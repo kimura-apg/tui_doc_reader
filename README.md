@@ -1,4 +1,4 @@
-# tdc (tui_doc_reader)
+# tdr (tui_doc_reader)
 
 Markdown / AsciiDoc を端末で綺麗に読むための TUI ビューアです。Rust 製。
 
@@ -18,14 +18,14 @@ cd ~/Development/tui_doc_reader
 cargo install --path .
 ```
 
-`~/.cargo/bin/tdc` が作られます。
+`~/.cargo/bin/tdr` が作られます。
 
 ## 使い方
 
 ```sh
-tdc README.md         # ファイルを開く
-tdc docs/             # ディレクトリを開く（左にツリー、右に文書）
-tdc samples/index.md  # 動作確認用のサンプル
+tdr README.md         # ファイルを開く
+tdr docs/             # ディレクトリを開く（左にツリー、右に文書）
+tdr samples/index.md  # 動作確認用のサンプル
 ```
 
 画面左端に行番号が出ます。選択中の行は行番号欄だけを薄くハイライトし、本文は強調しません。

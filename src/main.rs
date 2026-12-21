@@ -748,7 +748,7 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
 
 fn main() -> std::io::Result<()> {
     let Some(arg) = std::env::args().nth(1) else {
-        eprintln!("usage: tdc <file.md|file.adoc>");
+        eprintln!("usage: tdr <file.md|file.adoc>");
         std::process::exit(2);
     };
     let path = std::fs::canonicalize(&arg).unwrap_or_else(|_| PathBuf::from(&arg));
