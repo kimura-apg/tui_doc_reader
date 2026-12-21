@@ -23,8 +23,8 @@ cargo install --path .
 ## 使い方
 
 ```sh
-tdr README.md         # ファイルを開く
-tdr docs/             # ディレクトリを開く（左にツリー、右に文書）
+tdr README.md         # ファイルを開く（`e` で、そのファイルのあるディレクトリのツリーを表示）
+tdr docs/             # ディレクトリを開く（左にツリー、右に文書。起動時からツリー表示）
 tdr samples/index.md  # 動作確認用のサンプル
 ```
 

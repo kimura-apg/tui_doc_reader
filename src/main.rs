@@ -104,7 +104,13 @@ fn copy(text: &str) -> bool {
 impl App {
     fn new(path: PathBuf) -> Result<Self, String> {
         let doc = load(&path)?;
-        let tree = path.is_dir().then(|| Tree::new(path.clone()));
+        let is_dir = path.is_dir();
+        let root = if is_dir { Some(path.clone()) } else { path.parent().map(Path::to_path_buf) };
+        let tree = root.map(|r| {
+            let mut t = Tree::new(r);
+            t.reveal(&path);
+            t
+        });
         Ok(App {
             history: vec![Entry {
                 path: path.clone(),
@@ -121,12 +127,12 @@ impl App {
             hist_idx: 0,
             menu: None,
             menu_area: Rect::default(),
-            tree_focus: tree.is_some(),
+            tree_focus: is_dir,
             tree,
             tree_w: 0,
             gutter: 0,
             col: 0,
-            tree_visible: true,
+            tree_visible: is_dir,
             visual: None,
             status: String::new(),
             quit: false,
