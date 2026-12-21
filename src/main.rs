@@ -746,11 +746,34 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
     Ok(())
 }
 
+fn step(cmd: &mut Command) -> bool {
+    eprintln!("$ {cmd:?}");
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+// the repo is private, so update builds from a local clone instead of cargo install --git
+fn self_update() -> i32 {
+    let dir = std::env::var_os("TDR_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Development/tui_doc_reader")))
+        .unwrap_or_default();
+    if !dir.join(".git").is_dir() {
+        eprintln!("clone not found: {} (set TDR_DIR to your tui_doc_reader clone)", dir.display());
+        return 1;
+    }
+    let ok = step(Command::new("git").arg("-C").arg(&dir).args(["pull", "--ff-only"]))
+        && step(Command::new("cargo").args(["install", "--path"]).arg(&dir).args(["--locked", "--force"]));
+    i32::from(!ok)
+}
+
 fn main() -> std::io::Result<()> {
     let Some(arg) = std::env::args().nth(1) else {
-        eprintln!("usage: tdr <file.md|file.adoc>");
+        eprintln!("usage: tdr <file.md|file.adoc|dir> | tdr update");
         std::process::exit(2);
     };
+    if arg == "update" {
+        std::process::exit(self_update());
+    }
     let path = std::fs::canonicalize(&arg).unwrap_or_else(|_| PathBuf::from(&arg));
     let app = match App::new(path) {
         Ok(a) => a,

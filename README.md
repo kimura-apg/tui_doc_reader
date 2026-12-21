@@ -30,6 +30,14 @@ tdr samples/index.md  # 動作確認用のサンプル
 
 画面左端に行番号が出ます。選択中の行は行番号欄だけを薄くハイライトし、本文は強調しません。
 
+## アップデート
+
+```sh
+tdr update
+```
+
+`~/Development/tui_doc_reader`（環境変数 `TDR_DIR` で変更可）で `git pull --ff-only` を実行し、`cargo install --path . --locked --force` で入れ直します。`git` と `cargo` が必要です。clone の作業ツリーに未コミットの変更があって pull できない場合は、先に退避してください。
+
 ## キーバインド
 
 ### 文書ペイン
