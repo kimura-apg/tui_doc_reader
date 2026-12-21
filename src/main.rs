@@ -741,7 +741,14 @@ impl App {
 }
 
 fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
+    let mut last = None;
     while !app.quit {
+        // wide chars make ratatui's diff drift from the terminal when the pane layout changes
+        let sig = (app.tree_visible, app.path.clone(), app.menu.is_some(), term.size()?);
+        if last.as_ref() != Some(&sig) {
+            term.clear()?;
+            last = Some(sig);
+        }
         term.draw(|f| app.draw(f))?;
         match event::read()? {
             Event::Key(k) => app.key(k),
