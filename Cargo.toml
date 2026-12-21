@@ -1,0 +1,15 @@
+[package]
+name = "tui_doc_reader"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+open = "5.4.5"
+pulldown-cmark = "0.13.6"
+ratatui = "0.30.2"
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+unicode-width = "0.2.3"
+
+[[bin]]
+name = "tdc"
+path = "src/main.rs"

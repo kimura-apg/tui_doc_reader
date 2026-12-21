@@ -1,0 +1,42 @@
+= AsciiDoc サンプル
+
+*太字*、_斜体_、`code`、https://www.rust-lang.org[Rust公式]、xref:index.md[index へ戻る]。
+
+== リスト
+
+* 項目 A
+** 入れ子 B
+* 項目 C
+
+. 手順1
+. 手順2
+
+NOTE: 注意書きの表示例です。
+
+== 表
+
+|===
+|名前 |説明
+
+|Rust |システム言語
+|Go |サーバ向け言語
+|===
+
+== コード
+
+[source,rust]
+----
+fn main() {
+    println!("hello adoc");
+}
+----
+
+== 図
+
+[mermaid]
+----
+graph TD
+    A[Start] --> B[End]
+----
+
+<<リスト,上のリストへ>>
