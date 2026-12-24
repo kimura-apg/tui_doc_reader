@@ -14,11 +14,11 @@ impl Seg {
     }
 }
 
-#[derive(Clone, Copy)]
 pub enum Kind {
     Wrap,
     NoWrap,
     Rule(char),
+    Table { rows: Vec<Vec<Vec<Seg>>>, header: bool },
 }
 
 pub struct Block {
@@ -187,10 +187,66 @@ fn wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
     }
 }
 
+fn table_lines(rows: &[Vec<Vec<Seg>>], header: bool, prefix: &str, width: usize, bi: usize, out: &mut Vec<DLine>) {
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut widths = vec![1usize; cols];
+    for r in rows {
+        for (i, c) in r.iter().enumerate() {
+            widths[i] = widths[i].max(text_width(c));
+        }
+    }
+    let budget = width.saturating_sub(prefix.width() + 3 * cols + 1);
+    while widths.iter().sum::<usize>() > budget {
+        let (i, &w) = widths.iter().enumerate().max_by_key(|(_, w)| **w).unwrap();
+        // a wide char needs 2 cells
+        if w <= 2 {
+            break;
+        }
+        widths[i] -= 1;
+    }
+    let rule = |l: &str, m: &str, r: &str, h: &str| {
+        let body: Vec<String> = widths.iter().map(|w| h.repeat(w + 2)).collect();
+        DLine { segs: vec![Seg::new(prefix, dim()), Seg::new(format!("{l}{}{r}", body.join(m)), dim())], bg: None, block: bi }
+    };
+    out.push(rule("┌", "┬", "┐", "─"));
+    for (ri, r) in rows.iter().enumerate() {
+        let head = header && ri == 0;
+        let cells: Vec<Vec<Vec<Seg>>> = (0..cols)
+            .map(|i| {
+                let mut cell = r.get(i).cloned().unwrap_or_default();
+                if head {
+                    for s in &mut cell {
+                        s.style = s.style.add_modifier(Modifier::BOLD).fg(Color::Cyan);
+                    }
+                }
+                let tmp = Block { segs: cell, kind: Kind::Wrap, ..Block::blank("") };
+                let mut ls = vec![];
+                wrap(&tmp, widths[i], bi, &mut ls);
+                ls.into_iter().map(|l| l.segs).collect()
+            })
+            .collect();
+        let h = cells.iter().map(Vec::len).max().unwrap_or(1);
+        for k in 0..h {
+            let mut segs = vec![Seg::new(prefix, dim()), Seg::new("│ ", dim())];
+            for i in 0..cols {
+                let cell = cells[i].get(k).cloned().unwrap_or_default();
+                let pad = widths[i].saturating_sub(text_width(&cell));
+                segs.extend(cell);
+                segs.push(Seg::new(format!("{} {}", spaces(pad), if i + 1 < cols { "│ " } else { "│" }), dim()));
+            }
+            out.push(DLine { segs, bg: head.then_some(Color::Indexed(238)), block: bi });
+        }
+        if head && rows.len() > 1 {
+            out.push(rule("╞", "╪", "╡", "═"));
+        }
+    }
+    out.push(rule("└", "┴", "┘", "─"));
+}
+
 pub fn layout(doc: &Doc, width: usize) -> Vec<DLine> {
     let mut out = vec![];
     for (bi, b) in doc.blocks.iter().enumerate() {
-        match b.kind {
+        match &b.kind {
             Kind::Rule(c) => out.push(DLine {
                 segs: vec![Seg::new(c.to_string().repeat(width), dim())],
                 bg: None,
@@ -202,46 +258,15 @@ pub fn layout(doc: &Doc, width: usize) -> Vec<DLine> {
                 out.push(DLine { segs, bg: b.bg, block: bi });
             }
             Kind::Wrap => wrap(b, width, bi, &mut out),
+            Kind::Table { rows, header } => table_lines(rows, *header, &b.prefix, width, bi, &mut out),
         }
     }
     out
 }
 
 pub fn render_table(rows: Vec<Vec<Vec<Seg>>>, header: bool, prefix: &str) -> Vec<Block> {
-    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    if cols == 0 {
+    if rows.iter().all(|r| r.is_empty()) {
         return vec![];
     }
-    let mut widths = vec![0usize; cols];
-    for r in &rows {
-        for (i, c) in r.iter().enumerate() {
-            widths[i] = widths[i].max(text_width(c));
-        }
-    }
-    let line = |l: &str, m: &str, r: &str| {
-        let body: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
-        Block::nowrap(prefix, vec![Seg::new(format!("{l}{}{r}", body.join(m)), dim())], None)
-    };
-    let mut out = vec![line("┌", "┬", "┐")];
-    let n = rows.len();
-    for (ri, r) in rows.into_iter().enumerate() {
-        let mut segs = vec![Seg::new("│ ", dim())];
-        for i in 0..cols {
-            let mut cell = r.get(i).cloned().unwrap_or_default();
-            if header && ri == 0 {
-                for s in &mut cell {
-                    s.style = s.style.add_modifier(Modifier::BOLD);
-                }
-            }
-            let pad = widths[i] - text_width(&cell);
-            segs.extend(cell);
-            segs.push(Seg::new(format!("{} {}", spaces(pad), if i + 1 < cols { "│ " } else { "│" }), dim()));
-        }
-        out.push(Block::nowrap(prefix, segs, None));
-        if header && ri == 0 && n > 1 {
-            out.push(line("├", "┼", "┤"));
-        }
-    }
-    out.push(line("└", "┴", "┘"));
-    out
+    vec![Block { kind: Kind::Table { rows, header }, ..Block::blank(prefix) }]
 }

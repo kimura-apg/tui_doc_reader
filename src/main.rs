@@ -744,7 +744,7 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
     let mut last = None;
     while !app.quit {
         // wide chars make ratatui's diff drift from the terminal when the pane layout changes
-        let sig = (app.tree_visible, app.path.clone(), app.menu.is_some(), term.size()?);
+        let sig = (app.tree_visible, app.path.clone(), app.menu.is_some(), term.size()?, app.cursor, app.scroll);
         if last.as_ref() != Some(&sig) {
             term.clear()?;
             last = Some(sig);
