@@ -65,6 +65,7 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
     let mut out: Vec<Block> = vec![];
     let mut i = 0;
     let mut lang: Option<String> = None;
+    let mut header_attr = false;
     let mut pending_id: Option<String> = None;
     let mut counters: Vec<usize> = vec![];
     let n = lines.len();
@@ -97,6 +98,9 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
             let inner = &tt[1..tt.len() - 1];
             let mut parts = inner.split(',').map(str::trim);
             let first = parts.next().unwrap_or("");
+            if inner.contains("%header") || (inner.contains("opt") && inner.contains("header")) {
+                header_attr = true;
+            }
             if first == "source" {
                 lang = Some(parts.next().unwrap_or("").to_string());
             } else if first == "mermaid" {
@@ -141,7 +145,7 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
                     out.extend(code_blocks(&l, &inner.join("\n"), ""));
                 }
                 b'|' => {
-                    out.extend(table(&inner));
+                    out.extend(table(&inner, std::mem::take(&mut header_attr)));
                 }
                 b'_' | b'=' | b'*' => {
                     let mark = if tt.starts_with('_') { "▎ " } else { "│ " };
@@ -234,9 +238,8 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
     out
 }
 
-fn table(inner: &[&str]) -> Vec<Block> {
+fn table(inner: &[&str], mut header: bool) -> Vec<Block> {
     let mut rows: Vec<Vec<Vec<Seg>>> = vec![];
-    let mut header = false;
     for (idx, l) in inner.iter().enumerate() {
         let l = l.trim();
         if l.is_empty() {
@@ -356,4 +359,17 @@ pub fn inline(s: &str, base: Style) -> Vec<Seg> {
     }
     flush!();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_attribute_marks_table_header() {
+        for attr in ["[%header]", "[options=\"header\"]", "[cols=\"1,1\",opts=header]"] {
+            let blocks = parse(&format!("{attr}\n|===\n|a |b\n|c |d\n|===\n"));
+            assert!(blocks.blocks.iter().any(|b| matches!(b.kind, Kind::Table { header: true, .. })), "{attr}");
+        }
+    }
 }
