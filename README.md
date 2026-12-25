@@ -71,7 +71,7 @@ If a clone exists at `~/Development/tui_doc_reader` (override with the `TDR_DIR`
 | `y` | Yank the selection to the clipboard (only while selecting) |
 | `Esc` | Cancel the selection |
 | `w` | Toggle between fit-to-screen and horizontal scroll |
-| `i` | Enter edit mode |
+| `i` | INSERT at the current line |
 | `:` / `;` | Open the command window |
 | `?` | Show help |
 | `q` / `Ctrl+c` | Quit |
@@ -115,39 +115,40 @@ Most terminals send the same input for `Ctrl+i` and `Tab`, so going forward work
 | Click an action list item | Run it (clicking outside closes the list) |
 | Wheel | Scroll the pane under the pointer |
 
-## Edit mode
+## NORMAL and INSERT modes
 
-Press `i` to edit the block under the cursor. The block you type in keeps its rendered look: markup such as `#`, `**`, link URLs, code fences and table bars is hidden, and typing it (for example `## ` or `**bold**`) formats in place. Files are still saved as plain Markdown or AsciiDoc. AsciiDoc tables with cell specifiers are edited as source, and Mermaid shows its source with a preview below.
+The viewer is NORMAL mode. Press `i` to switch to INSERT at the current line and `Esc` to come back; the current mode is shown at the bottom left. The block you type in keeps its rendered look: markup such as `#`, `**`, link URLs, code fences and table bars is hidden, and typing it (for example `## ` or `**bold**`) formats in place. Files are still saved as plain Markdown or AsciiDoc. AsciiDoc tables with cell specifiers are edited as source, and Mermaid shows its source with a preview below.
 
-| Key | Action |
+| Key in INSERT | Action |
 |---|---|
-| `Esc` | Stop typing and select blocks; press again to return to viewing |
+| `Esc` / `Ctrl+c` | Back to NORMAL |
+| `Ctrl+o` | Command window |
 | `Enter` | New block. Continues lists, quotes and Markdown table rows (on an empty item or row, leaves them) |
 | `Alt+Enter` | Line break inside the block |
-| `/` at the start of a word | Commands: `/h1` `/h2` `/h3` `/text` `/bullet` `/number` `/todo` `/quote` `/table` `/link` `/code` `/divider` `/mermaid` `/note` (`//` types a slash) |
+| `/` at the start of a word | Insert: `/h1` `/h2` `/h3` `/text` `/bullet` `/number` `/todo` `/quote` `/table` `/link` `/code` `/divider` `/mermaid` `/note` (`//` types a slash) |
 | `Ctrl+k` | Insert a link, or edit the one under the cursor |
 | `Ctrl+/` | Show / hide the source of the block |
 | `Tab` / `Shift+Tab` | Next / previous table cell, or indent / outdent a list item |
-| `Ctrl+t` (typing), `Space` (selecting), click on a box | Toggle a checkbox |
-| `Alt+↑` / `Alt+↓`, `J` / `K` | Move the block |
-| `o` / `O`, `d`, `D` (selecting) | Add below / above, delete, duplicate |
-| `Ctrl+s` | Save |
-| `Ctrl+z` (or `u`) / `Ctrl+y` | Undo / redo |
+| `Ctrl+t`, click on a box | Toggle a checkbox |
+| `Alt+↑` / `Alt+↓` | Move the block |
+| `Ctrl+s` | Save (also works in NORMAL) |
+| `Ctrl+z` / `Ctrl+y` | Undo / redo |
 
-Nothing is written until you save, and leaving with unsaved changes asks first. If the file changed on disk since it was opened, saving needs a second `Ctrl+s`. Blocks you do not edit are written back unchanged.
+Nothing is written until you save. NORMAL shows unsaved text, and quitting or opening another file is refused until you save or discard it. If the file changed on disk since it was opened, saving needs a second try. Blocks you do not edit are written back unchanged.
 
 ## Commands
 
-`:` or `;` opens a command window, while viewing or while selecting blocks in edit mode. `Tab` / `↑` / `↓` pick a completion, `Enter` runs it, `Esc` closes.
+`:` or `;` in NORMAL, or `Ctrl+o` in INSERT, opens a command window. `Tab` / `↑` / `↓` pick a completion, `Enter` runs it, `Esc` closes.
 
 | Command | Action |
 |---|---|
 | `:w` | Save |
-| `:q` / `:q!` | Close edit mode or quit (`!` discards unsaved changes) |
-| `:wq` / `:x` | Save and close |
-| `:qa` / `:qa!` | Quit |
+| `:q` / `:q!` | Quit (`!` discards unsaved changes) |
+| `:wq` / `:x` | Save and quit |
+| `:qa` / `:qa!` | Same as `:q` / `:q!` |
 | `:e <file>` | Open a Markdown or AsciiDoc file (paths complete) |
-| `:edit` | Enter edit mode |
+| `:e!` | Discard changes and reload the file |
+| `:edit` | Enter INSERT |
 | `:toc <heading>` | Jump to a heading (names complete) |
 | `:wrap` / `:nowrap` | Fit to screen / horizontal scroll |
 | `:tree` | Show / hide the file tree |
@@ -165,6 +166,7 @@ The config file is `~/.config/tdr/config.toml` (`$XDG_CONFIG_HOME/tdr/config.tom
 wrap = true   # false starts in horizontal scroll mode
 tree = false  # true also shows the tree when opening a file
 images = true # false keeps headings at the normal size
+insert_numbers = true # false hides line numbers in INSERT
 # heading_font = "/path/to/font.otf"
 ```
 

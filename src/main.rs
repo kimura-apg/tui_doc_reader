@@ -80,7 +80,10 @@ struct App {
     hscroll: usize,
     hmax: usize,
     help: bool,
+    /// kept while viewing so unsaved text and undo history survive Esc
     editor: Option<Editor>,
+    insert: bool,
+    insert_numbers: bool,
     palette: Option<Palette>,
 }
 
@@ -89,16 +92,20 @@ fn load(path: &Path) -> Result<Doc, String> {
         return Ok(Doc { blocks: vec![] });
     }
     let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(parse(path, &src))
+}
+
+fn parse(path: &Path, src: &str) -> Doc {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    Ok(if matches!(ext.as_str(), "adoc" | "asciidoc" | "asc") {
-        adoc::parse(&src, path.parent().unwrap_or(Path::new(".")))
+    if matches!(ext.as_str(), "adoc" | "asciidoc" | "asc") {
+        adoc::parse(src, path.parent().unwrap_or(Path::new(".")))
     } else {
-        md::parse(&src)
-    })
+        md::parse(src)
+    }
 }
 
 fn copy(text: &str) -> bool {
@@ -157,6 +164,8 @@ impl App {
             hmax: 0,
             help: false,
             editor: None,
+            insert: false,
+            insert_numbers: true,
             palette: None,
         })
     }
@@ -189,6 +198,7 @@ impl App {
 
     fn apply(&mut self, config: config::Config) {
         self.wrap = config.wrap;
+        self.insert_numbers = config.insert_numbers;
         self.tree_visible |= config.tree && self.tree.is_some();
     }
 
@@ -200,25 +210,70 @@ impl App {
         self.status = if self.wrap { "画面内に収めて表示".into() } else { "横スクロール表示".into() };
     }
 
+    fn dirty(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::dirty)
+    }
+
     fn edit(&mut self) {
         if self.path.is_dir() {
             return;
         }
-        match Editor::open(&self.path) {
-            Ok(mut e) => {
-                e.select_line(self.cursor, self.width.max(10));
-                self.visual = None;
-                self.editor = Some(e);
+        let reusable = self.editor.as_ref().is_some_and(|e| e.path == self.path && (e.dirty() || !e.stale()));
+        if !reusable {
+            match Editor::open(&self.path) {
+                Ok(e) => self.editor = Some(e),
+                Err(e) => return self.status = e,
             }
-            Err(e) => self.status = e,
+        }
+        let Some(editor) = &mut self.editor else { return };
+        editor.numbers = self.insert_numbers;
+        editor.total = self.lines.len();
+        editor.scroll = self.scroll;
+        editor.status.clear();
+        editor.select_line(self.cursor, self.width.max(10));
+        self.visual = None;
+        self.insert = true;
+    }
+
+    /// Shows the buffer, saved or not, at the place that was being typed.
+    fn leave_insert(&mut self) {
+        let Some(editor) = self.editor.as_mut().filter(|_| self.insert) else { return };
+        self.insert = false;
+        self.status = std::mem::take(&mut editor.status);
+        let (line, scroll) = (editor.view_line(), editor.scroll);
+        let doc = parse(&self.path, &editor.source.serialize());
+        self.install(self.path.clone(), doc, line, scroll);
+    }
+
+    fn save(&mut self) -> bool {
+        let Some(editor) = self.editor.as_mut().filter(|e| e.dirty()) else {
+            self.notify("保存する変更はありません");
+            return true;
+        };
+        let saved = editor.save();
+        if !self.insert {
+            self.status = editor.status.clone();
+        }
+        saved
+    }
+
+    fn quit_unless_dirty(&mut self) {
+        if self.dirty() {
+            self.notify(UNSAVED);
+        } else {
+            self.quit = true;
         }
     }
 
-    fn close_editor(&mut self) {
-        let Some(mut editor) = self.editor.take() else { return };
-        let line = editor.view_line();
+    /// Drops the buffer and shows the file as it is on disk.
+    fn reload(&mut self) {
+        self.leave_insert();
         match load(&self.path) {
-            Ok(doc) => self.install(self.path.clone(), doc, line, line.saturating_sub(self.height / 3)),
+            Ok(doc) => {
+                self.editor = None;
+                self.install(self.path.clone(), doc, self.cursor, self.scroll);
+                self.status = "読み直しました".into();
+            }
             Err(e) => self.status = e,
         }
     }
@@ -233,67 +288,57 @@ impl App {
 
     fn notify(&mut self, message: impl Into<String>) {
         match &mut self.editor {
-            Some(e) => e.status = message.into(),
-            None => self.status = message.into(),
+            Some(e) if self.insert => e.status = message.into(),
+            _ => self.status = message.into(),
         }
     }
 
     fn command(&mut self, line: &str) {
         let (name, arg) = line.trim().split_once(' ').map_or((line.trim(), ""), |(n, a)| (n, a.trim()));
-        let dirty = self.editor.as_ref().is_some_and(Editor::dirty);
-        let refuse = "未保存の変更があります (:wq で保存 / :q! で破棄)";
         match name {
             "" => {}
-            "w" => match &mut self.editor {
-                Some(e) => {
-                    e.save();
-                }
-                None => self.status = "編集していないため、保存する変更はありません".into(),
-            },
-            "q" | "q!" | "qa" | "qa!" if dirty && !name.ends_with('!') => self.notify(refuse),
-            "q" | "q!" if self.editor.is_some() => {
-                self.close_editor();
+            "w" => {
+                self.save();
             }
-            "q" | "q!" | "qa" | "qa!" => self.quit = true,
-            "wq" | "x" => match &mut self.editor {
-                Some(e) => {
-                    if e.save() {
-                        self.close_editor();
-                    }
-                }
-                None => self.quit = true,
-            },
-            "e" if dirty => self.notify(refuse),
-            "e" => {
+            "q" | "qa" => self.quit_unless_dirty(),
+            "q!" | "qa!" => self.quit = true,
+            "wq" | "x" => self.quit = self.save(),
+            "e!" if arg.is_empty() => self.reload(),
+            "e" | "e!" if self.dirty() && name == "e" => self.notify(UNSAVED),
+            "e" | "e!" => {
                 let target = self.base().join(arg);
                 if !is_doc(&target) || !target.is_file() {
                     return self.notify(format!("開けるファイルではありません: {arg}"));
                 }
+                self.leave_insert();
                 self.editor = None;
                 self.tree_focus = false;
                 self.navigate(target.canonicalize().unwrap_or(target), None);
             }
-            "edit" if self.editor.is_none() => self.edit(),
+            "edit" if !self.insert => self.edit(),
             "edit" => {}
-            "toc" if self.editor.is_none() => self.jump_anchor(arg),
+            "toc" => {
+                self.leave_insert();
+                self.jump_anchor(arg);
+            }
             "wrap" | "nowrap" => {
                 if self.wrap != (name == "wrap") {
                     self.toggle_wrap();
                 }
             }
-            "tree" if self.editor.is_none() && self.tree.is_some() => {
+            "tree" if self.tree.is_some() => {
+                self.leave_insert();
                 self.tree_visible = !self.tree_visible;
                 self.tree_focus = self.tree_visible;
             }
             "help" => self.help = true,
-            "toc" | "tree" if self.editor.is_some() => self.notify(format!(":{name} は閲覧中のみ使えます")),
             _ => match name.parse::<usize>() {
-                Ok(n) if self.editor.is_none() => {
+                Ok(n) => {
+                    self.leave_insert();
                     self.cursor = n.saturating_sub(1);
                     self.clamp();
                     self.snap_link();
                 }
-                Ok(_) => self.notify("行への移動は閲覧中のみ使えます"),
                 Err(_) => self.notify(format!("使えないコマンドです: {name}")),
             },
         }
@@ -479,6 +524,9 @@ impl App {
     }
 
     fn navigate(&mut self, path: PathBuf, frag: Option<String>) {
+        if self.dirty() {
+            return self.status = UNSAVED.into();
+        }
         let doc = match load(&path) {
             Ok(d) => d,
             Err(e) => {
@@ -554,6 +602,9 @@ impl App {
     }
 
     fn travel(&mut self, delta: isize) {
+        if self.dirty() {
+            return self.status = UNSAVED.into();
+        }
         let target = self.hist_idx as isize + delta;
         if target < 0 || target as usize >= self.history.len() {
             return;
@@ -605,17 +656,20 @@ impl App {
             }
             return;
         }
-        if matches!(k.code, KeyCode::Char(':' | ';')) && self.editor.as_ref().is_none_or(Editor::commandable) {
+        if let Some(e) = self.editor.as_mut().filter(|_| self.insert) {
+            if ctrl && k.code == KeyCode::Char('o') && e.idle() {
+                self.palette = Some(Palette::default());
+            } else if matches!(e.key(k), Outcome::Leave) {
+                self.leave_insert();
+            }
+            return;
+        }
+        if matches!(k.code, KeyCode::Char(':' | ';')) {
             self.palette = Some(Palette::default());
             return;
         }
-        if let Some(e) = &mut self.editor {
-            match e.key(k) {
-                Outcome::Stay => {}
-                Outcome::Help => self.help = true,
-                Outcome::Close => self.close_editor(),
-                Outcome::Quit => self.quit = true,
-            }
+        if ctrl && k.code == KeyCode::Char('s') {
+            self.save();
             return;
         }
         self.status.clear();
@@ -650,8 +704,8 @@ impl App {
         let page = self.height.max(2) as isize;
 
         match k.code {
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('q') => self.quit_unless_dirty(),
+            KeyCode::Char('c') if ctrl => self.quit_unless_dirty(),
             KeyCode::Char('o') if ctrl => self.travel(-1),
             KeyCode::Char('i') if ctrl => self.travel(1),
             KeyCode::Tab => self.travel(1),
@@ -756,7 +810,7 @@ impl App {
             }
             return;
         }
-        if let Some(e) = &mut self.editor {
+        if let Some(e) = self.editor.as_mut().filter(|_| self.insert) {
             e.mouse(kind, col, row);
             return;
         }
@@ -828,9 +882,9 @@ impl App {
     fn draw(&mut self, f: &mut Frame) {
         let [body, bar] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
-        if let Some(e) = &mut self.editor {
+        if let Some(e) = self.editor.as_mut().filter(|_| self.insert) {
             e.draw(f, body);
-            f.render_widget(Paragraph::new(e.status_line()).style(status_style()), bar);
+            mode_bar(f, bar, ("INSERT", Color::Green), e.status_line());
             self.draw_overlays(f);
             return;
         }
@@ -945,17 +999,19 @@ impl App {
             f.render_widget(Paragraph::new(rows).block(blk), ta);
         }
 
+        let mark = if self.dirty() { "●未保存  " } else { "" };
         let status = if self.status.is_empty() {
             format!(
-                " {}  {}/{}  [Enter]操作 [Space]遷移 [n/N]リンク [v/V]選択 [y]ヤンク [H/L]ペイン [w]折返し [i]編集 [?]ヘルプ [q]終了",
+                " {mark}{}  {}/{}  [Enter]操作 [Space]遷移 [n/N]リンク [v/V]選択 [y]ヤンク [H/L]ペイン [w]折返し [i]編集 [?]ヘルプ [q]終了",
                 self.path.display(),
                 self.cursor + 1,
                 self.lines.len()
             )
         } else {
-            format!(" {}", self.status)
+            format!(" {mark}{}", self.status)
         };
-        f.render_widget(Paragraph::new(status).style(status_style()), bar);
+        let mode = if self.visual.is_some() { ("VISUAL", Color::Magenta) } else { ("NORMAL", Color::Blue) };
+        mode_bar(f, bar, mode, status);
 
         if let Some(m) = &mut self.menu {
             let w = (m.items.iter().map(|(l, _)| l.width()).max().unwrap_or(10) as u16 + 6)
@@ -1010,7 +1066,7 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
     while !app.quit {
         // wide chars make ratatui's diff drift from the terminal when the pane layout changes
         let overlay = (app.menu.is_some(), app.help);
-        let editing = app.editor.as_ref().map(|e| (e.sel, e.scroll, e.cursor.is_some()));
+        let editing = app.editor.as_ref().filter(|_| app.insert).map(|e| (e.sel, e.scroll));
         let command = app.palette.as_ref().map(|p| (p.input.clone(), p.selected));
         let sig = (command, app.tree_visible, app.path.clone(), overlay, term.size()?, app.cursor, app.scroll, app.hscroll, app.wrap, editing);
         if last.as_ref() != Some(&sig) {
@@ -1027,7 +1083,7 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
             Event::Key(k) => app.key(k),
             Event::Mouse(m) => app.mouse(m.kind, m.column, m.row),
             Event::Paste(s) => {
-                if let Some(e) = &mut app.editor {
+                if let Some(e) = app.editor.as_mut().filter(|_| app.insert) {
                     e.paste(&s);
                 }
             }
@@ -1136,28 +1192,38 @@ const HELP: &[&str] = &[
     "v / V, y         選択 (文字 / 行), ヤンク",
     "e                ツリー表示の切り替え",
     "H / L            ツリー / 文書へ移動",
-    "i                編集モード",
-    ": / ;            コマンド (Tab で補完)",
+    "i                INSERT (その行を編集)",
+    ": / ;            コマンド (:w :q :wq :e! など、Tab で補完)",
+    "Ctrl+s           保存",
     "q                終了",
     "",
-    "── 編集モード ──",
-    "Esc              入力終了 → もう一度で閲覧へ",
+    "── INSERT ──",
+    "Esc              NORMAL へ",
+    "Ctrl+o           コマンド",
     "Enter            新しいブロック / リストや表の行を継続",
     "Alt+Enter        ブロック内で改行",
-    "/                コマンド (/h1 /table /link など)",
+    "/                挿入 (/h1 /table /link など)",
     "Ctrl+k           リンクの挿入・編集",
     "Ctrl+/           ソース表示の切り替え",
     "Tab / Shift+Tab  次 / 前のセル、リストの字下げ",
-    "Ctrl+t / Space   チェックの切り替え (入力中 / 選択中)",
-    "Alt+↑↓ / J K     ブロックを移動",
-    "o / O, d, D      追加, 削除, 複製 (選択中)",
+    "Ctrl+t           チェックの切り替え",
+    "Alt+↑↓           ブロックを移動",
     "Ctrl+s           保存",
     "Ctrl+z / Ctrl+y  元に戻す / やり直し",
     "",
     "設定: ~/.config/tdr/config.toml",
     "  wrap = true    起動時に画面内に収める",
     "  tree = false   ファイルを開くときにツリーを表示",
+    "  insert_numbers = true  INSERT 中に行番号を表示",
 ];
+
+const UNSAVED: &str = "未保存の変更があります (:w で保存 / :q! で破棄して終了 / :e! で読み直す)";
+
+fn mode_bar(f: &mut Frame, area: Rect, (mode, color): (&str, Color), text: String) {
+    let badge = Style::default().bg(color).fg(Color::Black).add_modifier(Modifier::BOLD);
+    let line = Line::from(vec![Span::styled(format!(" {mode} "), badge), Span::raw(text)]);
+    f.render_widget(Paragraph::new(line).style(status_style()), area);
+}
 
 fn status_style() -> Style {
     Style::default().bg(Color::Rgb(40, 40, 50)).fg(Color::Gray)

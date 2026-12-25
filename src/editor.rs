@@ -268,9 +268,7 @@ struct Large {
 
 pub enum Outcome {
     Stay,
-    Help,
-    Close,
-    Quit,
+    Leave,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -297,22 +295,22 @@ enum Prompt {
         selected: usize,
     },
     Form(Form),
-    Unsaved {
-        quit: bool,
-    },
 }
 
-type Snapshot = (Source, usize, Option<usize>);
+type Snapshot = (Source, usize, usize);
 
 pub struct Editor {
-    path: PathBuf,
+    pub path: PathBuf,
     adoc: bool,
     pub source: Source,
     saved: Source,
     disk: String,
     pub sel: usize,
-    /// byte offset in the selected block while typing
-    pub cursor: Option<usize>,
+    /// byte offset in the selected block
+    pub cursor: usize,
+    pub numbers: bool,
+    /// line count of the last draw, which sizes the number column
+    pub total: usize,
     pub scroll: usize,
     follow: bool,
     prompt: Prompt,
@@ -349,7 +347,9 @@ impl Editor {
             source,
             disk,
             sel: 0,
-            cursor: None,
+            cursor: 0,
+            numbers: true,
+            total: 0,
             scroll: 0,
             follow: true,
             prompt: Prompt::None,
@@ -390,23 +390,37 @@ impl Editor {
         &self.cache[&self.source.chunks[i].text]
     }
 
-    /// Picks the block shown around `line` of the full view.
+    /// Puts the cursor at the end of the text shown on `line` of the full view.
     pub fn select_line(&mut self, line: usize, width: usize) {
         self.width = width;
-        let mut top = 0;
+        let (mut top, mut row) = (0, 0);
         for i in 0..self.source.chunks.len() {
-            top += self.rendered(i).len() + 1;
-            self.sel = i;
+            let len = self.rendered(i).len() + 1;
+            (self.sel, row) = (i, line.saturating_sub(top));
+            top += len;
             if top > line {
                 break;
             }
         }
-        self.cursor = Some(self.text().len());
+        let view = self.view();
+        let row = row.min(view.rows.len().saturating_sub(1));
+        self.cursor = view.offset_at(row, usize::MAX).unwrap_or(self.text().len());
         self.snap();
+        self.follow = true;
     }
 
     pub fn view_line(&mut self) -> usize {
-        (0..self.sel).map(|i| self.rendered(i).len() + 1).sum()
+        let above: usize = (0..self.sel).map(|i| self.rendered(i).len() + 1).sum();
+        above + self.view().caret(self.cursor).0
+    }
+
+    pub fn idle(&self) -> bool {
+        self.prompt == Prompt::None
+    }
+
+    /// True when the file no longer holds what this buffer was read from or saved as.
+    pub fn stale(&self) -> bool {
+        std::fs::read_to_string(&self.path).is_ok_and(|now| now != self.disk)
     }
 
     fn text(&self) -> &str {
@@ -419,10 +433,8 @@ impl Editor {
 
     /// Moves the cursor out of hidden fences and delimiters.
     fn snap(&mut self) {
-        if let Some(at) = self.cursor {
-            let at = at.min(self.text().len());
-            self.cursor = Some(self.view().snap(at));
-        }
+        let at = self.cursor.min(self.text().len());
+        self.cursor = self.view().snap(at);
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -448,15 +460,14 @@ impl Editor {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        let Some(at) = self.cursor else { return };
-        self.source.chunks[self.sel].text.insert_str(at, s);
-        self.cursor = Some(at + s.len());
+        self.source.chunks[self.sel].text.insert_str(self.cursor, s);
+        self.cursor += s.len();
     }
 
     pub fn paste(&mut self, s: &str) {
         if let Prompt::Form(form) = &mut self.prompt {
             form.fields[form.focus].1.push_str(s.trim());
-        } else if self.cursor.is_some() && self.prompt == Prompt::None {
+        } else if self.prompt == Prompt::None {
             self.checkpoint();
             self.insert_str(&s.replace("\r\n", "\n").replace('\r', "\n"));
             self.follow = true;
@@ -465,7 +476,7 @@ impl Editor {
 
     fn replace_range(&mut self, from: usize, to: usize, with: &str) {
         self.source.chunks[self.sel].text.replace_range(from..to, with);
-        self.cursor = Some(from + with.len());
+        self.cursor = from + with.len();
     }
 
     /// Byte range of the source line holding `at`.
@@ -479,7 +490,7 @@ impl Editor {
     fn new_block(&mut self, at: usize, text: String, cursor: usize) {
         self.source.insert(at, text);
         self.sel = at;
-        self.cursor = Some(cursor);
+        self.cursor = cursor;
     }
 
     fn in_fence(&self, at: usize) -> bool {
@@ -515,11 +526,11 @@ impl Editor {
         }
         self.source.chunks[self.sel].text.insert_str(after, &format!("\n{row}"));
         let first = self.view().regions().find(|(_, r, _)| r.from > after).map(|(_, r, _)| r.from);
-        self.cursor = first.or(Some(after + 1));
+        self.cursor = first.unwrap_or(after + 1);
     }
 
     fn enter(&mut self) {
-        let Some(mut at) = self.cursor else { return };
+        let mut at = self.cursor;
         self.checkpoint();
         let view = self.view();
         let here = view.region(at).and_then(|i| view.nth(i));
@@ -540,7 +551,7 @@ impl Editor {
                 self.source.chunks[self.sel].text.insert_str(at, &format!("{closer}{opener}"));
                 at += closer.len();
             }
-            self.cursor = Some(at);
+            self.cursor = at;
         }
         let (start, end) = self.line_at(at);
         let line = self.text()[start..end].to_string();
@@ -549,7 +560,7 @@ impl Editor {
         if opening && (!self.adoc && fence.starts_with("```") || self.adoc && fence == "----") {
             let close = if self.adoc { fence.to_string() } else { "```".to_string() };
             self.insert_str(&format!("\n\n{close}"));
-            self.cursor = Some(at + 1);
+            self.cursor = at + 1;
             return;
         }
         let (start, end) = self.line_at(at);
@@ -566,7 +577,7 @@ impl Editor {
                 self.source.chunks[self.sel].text.truncate(cut);
                 let here = if cut == 0 { self.sel } else { self.sel + 1 };
                 if cut == 0 {
-                    self.cursor = Some(0);
+                    self.cursor = 0;
                     self.source.chunks[self.sel].text = rest;
                     return;
                 }
@@ -584,7 +595,7 @@ impl Editor {
         if head.is_empty() && !tail.is_empty() {
             self.source.insert(self.sel, String::new());
             self.sel += 1;
-            self.cursor = Some(0);
+            self.cursor = 0;
             return;
         }
         self.source.chunks[self.sel].text = head;
@@ -600,7 +611,7 @@ impl Editor {
     }
 
     fn backspace(&mut self) {
-        let Some(at) = self.cursor else { return };
+        let at = self.cursor;
         let view = self.view();
         if let Some((from, to)) = view.before(at) {
             if !self.typing {
@@ -614,7 +625,7 @@ impl Editor {
         let previous = index.checked_sub(1).and_then(|i| view.nth(i));
         let (start, end) = self.line_at(region.from);
         match (kind, previous) {
-            (Kind::Table, _) => self.cursor = Some(previous.map_or(at, |(_, p, _)| p.to)),
+            (Kind::Table, _) => self.cursor = previous.map_or(at, |(_, p, _)| p.to),
             (Kind::Raw, _) if at > 0 => {
                 self.checkpoint();
                 let from = at - self.text()[..at].chars().next_back().map_or(0, char::len_utf8);
@@ -632,9 +643,9 @@ impl Editor {
             (Kind::Code, _) if previous.is_none() && self.text().lines().count() <= 3 && region.from == end => {
                 self.checkpoint();
                 self.source.chunks[self.sel].text.clear();
-                self.cursor = Some(0);
+                self.cursor = 0;
             }
-            (_, Some((_, p, _))) => self.cursor = Some(p.to),
+            (_, Some((_, p, _))) => self.cursor = p.to,
             _ => self.join_previous(),
         }
     }
@@ -644,7 +655,7 @@ impl Editor {
             if self.text().is_empty() && self.source.chunks.len() > 1 {
                 self.checkpoint();
                 self.source.remove(0);
-                self.cursor = Some(0);
+                self.cursor = 0;
             }
             return;
         }
@@ -662,11 +673,11 @@ impl Editor {
             self.source.chunks.remove(self.sel);
         }
         self.sel -= 1;
-        self.cursor = Some(join);
+        self.cursor = join;
     }
 
     fn delete(&mut self) {
-        let Some(at) = self.cursor else { return };
+        let at = self.cursor;
         let view = self.view();
         if let Some((from, to)) = view.after(at) {
             self.checkpoint();
@@ -675,20 +686,20 @@ impl Editor {
     }
 
     fn tab(&mut self, back: bool) {
-        let Some(at) = self.cursor else { return };
+        let at = self.cursor;
         let view = self.view();
         if view.region(at).and_then(|i| view.nth(i)).is_some_and(|(_, _, k)| k == Kind::Table) {
             let cells: Vec<usize> = view.regions().filter(|r| r.2 == Kind::Table).map(|r| r.1.from).collect();
             let next = if back { cells.iter().rev().find(|&&c| c < at) } else { cells.iter().find(|&&c| c > at) };
             match next {
-                Some(&c) => self.cursor = Some(c),
+                Some(&c) => self.cursor = c,
                 None if !back => {
                     self.checkpoint();
                     let body = self.text().trim_end_matches("\n|===").len();
                     let cols = view.rows.iter().map(|r| r.regions.len()).max().unwrap_or(1);
                     let row = if self.adoc { vec!["|"; cols].join(" ") + " " } else { format!("|{}", "  |".repeat(cols)) };
                     self.source.chunks[self.sel].text.insert_str(body, &format!("\n{row}"));
-                    self.cursor = self.view().regions().find(|(_, r, _)| r.from > body).map(|(_, r, _)| r.from);
+                    self.cursor = self.view().regions().find(|(_, r, _)| r.from > body).map_or(body, |(_, r, _)| r.from);
                 }
                 None => {}
             }
@@ -711,10 +722,10 @@ impl Editor {
         };
         if !back {
             self.source.chunks[self.sel].text.insert_str(start + pos, &add);
-            self.cursor = Some(at + add.len());
+            self.cursor = at + add.len();
         } else if line[pos..].starts_with(&add) && (pos == 0 && line.starts_with(&add) || marker.next.trim_start().find(' ') > Some(1)) {
             self.source.chunks[self.sel].text.replace_range(start + pos..start + pos + add.len(), "");
-            self.cursor = Some(at.saturating_sub(add.len()).max(start));
+            self.cursor = at.saturating_sub(add.len()).max(start);
         }
     }
 
@@ -736,51 +747,44 @@ impl Editor {
         let view = self.view();
         let regions: Vec<_> = view.regions().collect();
         let Some(&(row, region, _)) = (if down { regions.first() } else { regions.last() }) else { return };
-        self.cursor = match x {
-            Some(x) => view.offset_at(row, x),
-            None => Some(if down { region.from } else { region.to }),
-        };
+        let edge = if down { region.from } else { region.to };
+        self.cursor = x.and_then(|x| view.offset_at(row, x)).unwrap_or(edge);
     }
 
     fn vertical(&mut self, down: bool) {
-        let Some(at) = self.cursor else { return };
+        let at = self.cursor;
         let view = self.view();
         let (row, x) = view.caret(at);
         let target = view.regions().map(|r| r.0).filter(|&y| if down { y > row } else { y < row });
         let target = if down { target.min() } else { target.max() };
         match target {
-            Some(y) => self.cursor = view.offset_at(y, x),
+            Some(y) => self.cursor = view.offset_at(y, x).unwrap_or(at),
             None => self.cross(down, Some(x)),
         }
     }
 
     fn horizontal(&mut self, right: bool) {
-        let Some(at) = self.cursor else { return };
+        let at = self.cursor;
         let view = self.view();
         let step = if right { view.after(at).map(|c| c.1) } else { view.before(at).map(|c| c.0) };
         if let Some(to) = step {
-            self.cursor = Some(to);
+            self.cursor = to;
             return;
         }
         let Some(index) = view.region(at) else { return };
         let next = if right { view.nth(index + 1) } else { index.checked_sub(1).and_then(|i| view.nth(i)) };
         match next {
-            Some((_, r, _)) => self.cursor = Some(if right { r.from } else { r.to }),
+            Some((_, r, _)) => self.cursor = if right { r.from } else { r.to },
             None => self.cross(right, None),
         }
     }
 
     fn line_edge(&mut self, end: bool) {
-        let Some(at) = self.cursor else { return };
+        let at = self.cursor;
         let view = self.view();
         if let Some((_, r, _)) = view.region(at).and_then(|i| view.nth(i)) {
-            self.cursor = Some(if end { r.to } else { r.from });
+            self.cursor = if end { r.to } else { r.from };
         }
-    }
-
-    /// True when keys are commands rather than text being typed.
-    pub fn commandable(&self) -> bool {
-        self.cursor.is_none() && self.prompt == Prompt::None
     }
 
     pub fn save(&mut self) -> bool {
@@ -806,19 +810,11 @@ impl Editor {
         }
     }
 
-    fn leave(&mut self, quit: bool) -> Outcome {
-        if self.dirty() {
-            self.prompt = Prompt::Unsaved { quit };
-            return Outcome::Stay;
-        }
-        if quit { Outcome::Quit } else { Outcome::Close }
-    }
-
     /// Adds `text` as its own block, or fills the current one when it is empty.
     fn insert_block(&mut self, text: String, cursor: usize) {
         if self.text().is_empty() {
             self.source.chunks[self.sel].text = text;
-            self.cursor = Some(cursor);
+            self.cursor = cursor;
         } else {
             self.new_block(self.sel + 1, text, cursor);
         }
@@ -826,7 +822,7 @@ impl Editor {
     }
 
     fn run_command(&mut self, cmd: Cmd) {
-        let at = self.cursor.unwrap_or(self.text().len());
+        let at = self.cursor;
         match cmd {
             Cmd::Line(md_prefix, adoc_prefix) => {
                 self.checkpoint();
@@ -841,7 +837,7 @@ impl Editor {
                     list_marker(line, self.adoc).map_or(0, |m| m.len)
                 };
                 self.source.chunks[self.sel].text.replace_range(start..start + old, prefix);
-                self.cursor = Some(at.saturating_sub(old).max(start) + prefix.len());
+                self.cursor = at.saturating_sub(old).max(start) + prefix.len();
             }
             Cmd::Block(md_text, adoc_text) => {
                 self.checkpoint();
@@ -876,7 +872,7 @@ impl Editor {
                 let text = table_template(self.adoc, number(&first, 12), number(&second, 100));
                 self.insert_block(text, 0);
                 // the first header cell
-                self.cursor = self.view().regions().next().map(|(_, r, _)| r.to);
+                self.cursor = self.view().regions().next().map_or(0, |(_, r, _)| r.to);
             }
             FormKind::Link => {
                 let url = second.trim().replace(' ', "%20");
@@ -894,9 +890,6 @@ impl Editor {
                     format!("link:{url}[{label}]")
                 };
                 let (from, to) = form.range;
-                if self.cursor.is_none() {
-                    self.cursor = Some(to);
-                }
                 self.replace_range(from, to, &text);
             }
         }
@@ -904,10 +897,8 @@ impl Editor {
 
     /// Closes the `/` menu, keeping what was typed as text.
     fn keep_literal(&mut self, text: &str) {
-        if self.cursor.is_some() {
-            self.checkpoint();
-            self.insert_str(text);
-        }
+        self.checkpoint();
+        self.insert_str(text);
     }
 
     fn menu_mouse(&mut self, kind: MouseEventKind, col: u16, row: u16) {
@@ -993,22 +984,6 @@ impl Editor {
                 self.form_key(k, form);
                 return Outcome::Stay;
             }
-            Prompt::Unsaved { quit } => {
-                let done = match k.code {
-                    KeyCode::Char('s') => self.save(),
-                    KeyCode::Char('d') => true,
-                    KeyCode::Esc => false,
-                    _ => {
-                        self.prompt = Prompt::Unsaved { quit };
-                        return Outcome::Stay;
-                    }
-                };
-                return match (done, quit) {
-                    (false, _) => Outcome::Stay,
-                    (true, true) => Outcome::Quit,
-                    (true, false) => Outcome::Close,
-                };
-            }
             Prompt::None => {}
         }
         self.status.clear();
@@ -1017,8 +992,9 @@ impl Editor {
             return Outcome::Stay;
         }
         self.overwrite = false;
-        if ctrl && k.code == KeyCode::Char('c') {
-            return self.leave(true);
+        if k.code == KeyCode::Esc || ctrl && k.code == KeyCode::Char('c') {
+            self.typing = false;
+            return Outcome::Leave;
         }
         if ctrl && matches!(k.code, KeyCode::Char('z')) {
             self.time_travel(true);
@@ -1038,14 +1014,11 @@ impl Editor {
             self.snap();
             return Outcome::Stay;
         }
-        if ctrl && k.code == KeyCode::Char('k') && let Some(at) = self.cursor {
-            self.link_form(at);
+        if ctrl && k.code == KeyCode::Char('k') {
+            self.link_form(self.cursor);
             return Outcome::Stay;
         }
-        match self.cursor {
-            Some(at) => self.typing_key(k, at, ctrl, alt),
-            None => return self.block_key(k),
-        }
+        self.typing_key(k, self.cursor, ctrl, alt);
         Outcome::Stay
     }
 
@@ -1077,10 +1050,9 @@ impl Editor {
 
     fn typing_key(&mut self, k: KeyEvent, at: usize, ctrl: bool, alt: bool) {
         match k.code {
-            KeyCode::Esc => self.cursor = None,
             KeyCode::Char('t') if ctrl => {
                 self.toggle_line(at);
-                self.cursor = Some(at);
+                self.cursor = at;
             }
             KeyCode::Char('a') if ctrl => self.line_edge(false),
             KeyCode::Char('e') if ctrl => self.line_edge(true),
@@ -1117,54 +1089,6 @@ impl Editor {
         self.typing = false;
     }
 
-    fn block_key(&mut self, k: KeyEvent) -> Outcome {
-        let last = self.source.chunks.len() - 1;
-        match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => return self.leave(false),
-            KeyCode::Char('?') => return Outcome::Help,
-            KeyCode::Char('j') | KeyCode::Down => self.sel = (self.sel + 1).min(last),
-            KeyCode::Char('k') | KeyCode::Up => self.sel = self.sel.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => self.sel = 0,
-            KeyCode::Char('G') | KeyCode::End => self.sel = last,
-            KeyCode::Char('J') => self.move_block(true),
-            KeyCode::Char('K') => self.move_block(false),
-            KeyCode::Enter | KeyCode::Char('i') => self.cursor = Some(self.text().len()),
-            KeyCode::Char('o') => {
-                self.checkpoint();
-                self.new_block(self.sel + 1, String::new(), 0);
-            }
-            KeyCode::Char('O') => {
-                self.checkpoint();
-                self.new_block(self.sel, String::new(), 0);
-            }
-            KeyCode::Char('d') | KeyCode::Delete => {
-                self.checkpoint();
-                self.source.remove(self.sel);
-                self.sel = self.sel.min(self.source.chunks.len() - 1);
-                self.status = "削除しました (u で元に戻す)".into();
-            }
-            KeyCode::Char('D') => {
-                self.checkpoint();
-                let copy = self.text().to_string();
-                self.source.insert(self.sel + 1, copy);
-                self.sel += 1;
-            }
-            KeyCode::Char('u') => self.time_travel(true),
-            KeyCode::Char(' ') => {
-                let mut at = 0;
-                for line in self.text().to_string().split('\n') {
-                    if self.toggle_line(at) {
-                        break;
-                    }
-                    at += line.len() + 1;
-                }
-            }
-            KeyCode::Char('/') => self.prompt = Prompt::Slash { query: String::new(), selected: 0 },
-            _ => {}
-        }
-        Outcome::Stay
-    }
-
     pub fn mouse(&mut self, kind: MouseEventKind, col: u16, row: u16) {
         if matches!(self.prompt, Prompt::Slash { .. } | Prompt::Form(_)) {
             return self.menu_mouse(kind, col, row);
@@ -1183,13 +1107,13 @@ impl Editor {
                 let Some(&(block, line)) = self.rows.get(y) else { return };
                 self.follow = true;
                 let x = (col.saturating_sub(self.area.x + 2)) as usize + self.shift;
-                if self.cursor.is_some() && block == self.sel {
+                if block == self.sel {
                     // a large glyph covers more cells than the text it stands for
                     let x = match self.zoom {
                         Some((row, text, image)) if row == line && image > 0 => x * text / image,
                         _ => x,
                     };
-                    self.cursor = self.view().offset_at(line, x).or(self.cursor);
+                    self.cursor = self.view().offset_at(line, x).unwrap_or(self.cursor);
                     return;
                 }
                 let box_index = {
@@ -1199,7 +1123,6 @@ impl Editor {
                 };
                 self.sel = block;
                 if let Some(mut n) = box_index {
-                    self.cursor = None;
                     let mut at = 0;
                     for source_line in self.text().to_string().split('\n') {
                         if toggle_box(source_line).is_some() {
@@ -1211,10 +1134,12 @@ impl Editor {
                         }
                         at += source_line.len() + 1;
                     }
+                    self.cursor = self.text().len();
+                    self.snap();
                     return;
                 }
                 let view = self.view();
-                self.cursor = view.offset_at(line.min(view.rows.len() - 1), x).or(Some(self.text().len()));
+                self.cursor = view.offset_at(line.min(view.rows.len() - 1), x).unwrap_or(self.text().len());
                 self.snap();
             }
             _ => {}
@@ -1222,19 +1147,11 @@ impl Editor {
     }
 
     pub fn status_line(&self) -> String {
-        if let Prompt::Unsaved { .. } = self.prompt {
-            return " 未保存の変更があります  s: 保存して閉じる  d: 破棄して閉じる  Esc: 戻る".into();
-        }
         if !self.status.is_empty() {
             return format!(" {}", self.status);
         }
-        let mark = if self.dirty() { " ●未保存" } else { "" };
-        let keys = if self.cursor.is_some() {
-            "[Esc]ブロック選択 [/]コマンド [Ctrl+k]リンク [Ctrl+s]保存 [Ctrl+z]元に戻す"
-        } else {
-            "[Enter]編集 [o]追加 [/]挿入 [J/K]移動 [d]削除 [Esc]閉じる [?]ヘルプ"
-        };
-        format!(" 編集 {}/{}{mark}  {keys}", self.sel + 1, self.source.chunks.len())
+        let mark = if self.dirty() { "●未保存  " } else { "" };
+        format!(" {mark}[Esc]NORMAL [/]挿入 [Ctrl+o]:コマンド [Ctrl+k]リンク [Ctrl+s]保存 [Ctrl+z]元に戻す")
     }
 
     /// The heading around the cursor as an image, when the terminal can show one.
@@ -1261,7 +1178,11 @@ impl Editor {
         Some(Large { rows: start..end, image, caret: Some(usize::from(col)), width: text.width() })
     }
 
-    pub fn draw(&mut self, f: &mut Frame, area: Rect) {
+    pub fn draw(&mut self, f: &mut Frame, mut area: Rect) {
+        let gutter = if self.numbers { (self.total.max(1).to_string().len() + 1) as u16 } else { 0 };
+        let number_area = Rect { width: gutter.min(area.width), ..area };
+        area.x += number_area.width;
+        area.width -= number_area.width;
         self.area = area;
         let width = (area.width as usize).saturating_sub(3).max(10);
         if width != self.width {
@@ -1276,11 +1197,11 @@ impl Editor {
         self.zoom = None;
         for i in 0..self.source.chunks.len() {
             let selected = i == self.sel;
-            let editing = self.cursor.filter(|_| selected);
+            let editing = selected.then_some(self.cursor);
             let bar = if !selected {
                 Span::raw("  ")
             } else {
-                Span::styled("▎ ", Style::default().fg(if editing.is_some() { Color::Yellow } else { Color::Cyan }))
+                Span::styled("▎ ", Style::default().fg(Color::Yellow))
             };
             let top = lines.len();
             let back = Style::default().bg(Color::Rgb(40, 44, 58));
@@ -1398,6 +1319,15 @@ impl Editor {
             };
             (y, x + typed)
         });
+        self.total = lines.len();
+        let current = caret.map(|c| c.0);
+        let numbers: Vec<Line> = (self.scroll..self.total.min(self.scroll + height))
+            .map(|i| {
+                let style = if Some(i) == current { Style::default().fg(Color::Yellow) } else { crate::doc::dim() };
+                Line::styled(format!("{:>w$} ", i + 1, w = usize::from(number_area.width.saturating_sub(1))), style)
+            })
+            .collect();
+        f.render_widget(Paragraph::new(numbers), number_area);
         let visible: Vec<Line> = lines.into_iter().skip(self.scroll).take(height).collect();
         f.render_widget(Paragraph::new(visible), area);
 
@@ -1510,7 +1440,7 @@ mod tests {
         let path = temp(name, content);
         let mut e = Editor::open(&path).unwrap();
         e.sel = e.source.chunks.len() - 1;
-        e.cursor = Some(e.text().len());
+        e.cursor = e.text().len();
         e
     }
 
@@ -1542,7 +1472,7 @@ mod tests {
     #[test]
     fn enter_splits_paragraphs_and_backspace_joins_them() {
         let mut e = editing("split.md", "onetwo\n");
-        e.cursor = Some(3);
+        e.cursor = 3;
         press(&mut e, KeyCode::Enter);
         assert_eq!(e.source.serialize(), "one\n\ntwo\n");
         press(&mut e, KeyCode::Backspace);
@@ -1554,10 +1484,10 @@ mod tests {
     #[test]
     fn tables_tab_between_cells_and_grow() {
         let mut e = editing("table.md", "| a | b |\n|---|---|\n| 1 | 2 |\n");
-        e.cursor = Some(0);
+        e.cursor = 0;
         for want in ["a", "b", "1", "2"] {
             press(&mut e, KeyCode::Tab);
-            assert!(e.text()[e.cursor.unwrap()..].starts_with(want), "{want}");
+            assert!(e.text()[e.cursor..].starts_with(want), "{want}");
         }
         press(&mut e, KeyCode::Tab);
         type_text(&mut e, "3");
@@ -1575,7 +1505,7 @@ mod tests {
     #[test]
     fn editing_hidden_markup_keeps_it_balanced() {
         let mut e = editing("bold.md", "a **bc** d\n");
-        e.cursor = Some(5);
+        e.cursor = 5;
         press(&mut e, KeyCode::Enter);
         assert_eq!(e.source.serialize(), "a **b**\n\n**c** d\n");
         let mut e = editing("erase.md", "a **b**\n");
@@ -1624,10 +1554,21 @@ mod tests {
         term.draw(|f| e.draw(f, f.area())).unwrap();
         let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         assert!(screen.contains("abc /h"), "{screen}");
-        // text starts at column 2, so the menu hangs under the cursor after "abc /h"
-        assert_eq!((e.menu.0.x, e.menu.0.y), (9, 2));
-        e.mouse(MouseEventKind::Down(MouseButton::Left), 10, 3);
+        // text starts after the number column and bar, so the menu hangs under the cursor after "abc /h"
+        assert_eq!((e.menu.0.x, e.menu.0.y), (11, 2));
+        e.mouse(MouseEventKind::Down(MouseButton::Left), 12, 3);
         assert_eq!(e.source.serialize(), "## abc \n");
+    }
+
+    #[test]
+    fn escape_leaves_insert_and_view_lines_round_trip() {
+        let mut e = editing("lines.md", "# t\n\nabc\n\ndef\n");
+        e.select_line(0, 40);
+        assert_eq!((e.sel, e.view_line()), (0, 0));
+        let last = (0..3).map(|i| e.rendered(i).len() + 1).sum::<usize>() - 2;
+        e.select_line(last, 40);
+        assert_eq!((e.sel, e.cursor, e.view_line()), (2, 3, last));
+        assert!(matches!(e.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), Outcome::Leave));
     }
 
     #[test]
