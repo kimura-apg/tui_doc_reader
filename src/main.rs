@@ -2,6 +2,7 @@ mod adoc;
 mod adoc_pre;
 mod adoc_table;
 mod code;
+mod completion;
 mod config;
 mod doc;
 mod editor;
@@ -1731,13 +1732,24 @@ fn self_update() -> i32 {
 
 fn main() -> std::io::Result<()> {
     let Some(arg) = std::env::args().nth(1) else {
-        eprintln!("usage: tdr <file.md|file.adoc|dir> | tdr config | tdr update");
+        eprintln!("usage: tdr <file.md|file.adoc|dir> | tdr config | tdr update | tdr completions zsh");
         std::process::exit(2);
     };
+    if arg == "completions" {
+        if std::env::args().nth(2).as_deref() != Some("zsh") {
+            eprintln!("usage: tdr completions zsh");
+            std::process::exit(2);
+        }
+        print!("{}", completion::ZSH);
+        return Ok(());
+    }
     if arg == "update" {
         std::process::exit(self_update());
     }
     if arg == "config" {
+        if let Some(notice) = completion::auto_setup() {
+            eprintln!("{notice}");
+        }
         return settings::run();
     }
     let path = std::fs::canonicalize(&arg).unwrap_or_else(|_| PathBuf::from(&arg));
@@ -1752,7 +1764,7 @@ fn main() -> std::io::Result<()> {
     let images = config.images;
     let font = config.heading_font.clone();
     app.apply(config);
-    app.status = warning.unwrap_or_default();
+    app.status = warning.or_else(completion::auto_setup).unwrap_or_default();
     let mut term = ratatui::init();
     // prepared even when off, so the settings screen can turn it on
     heading::set_enabled(images);

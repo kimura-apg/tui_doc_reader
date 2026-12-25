@@ -22,6 +22,10 @@ cargo install --git https://github.com/kimura-apg/tui_doc_reader --locked
 
 This creates `~/.cargo/bin/tdr`. If you get `command not found`, add `~/.cargo/bin` to your `PATH`.
 
+### Shell completion (zsh)
+
+On its first run `tdr` writes `~/.config/tdr/completion.zsh` and appends one line to `~/.zshrc` (or `$ZDOTDIR/.zshrc`) that sources it. Run `exec zsh` afterwards. `Tab` then completes `update`, `config`, `completions` and Markdown / AsciiDoc files. If you remove the line, it is not added again; delete `completion.zsh` to set it up anew. `tdr completions zsh` prints the script.
+
 For development, clone the repository and install from the clone.
 
 ```sh
