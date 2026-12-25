@@ -1,9 +1,12 @@
 mod adoc;
+mod adoc_pre;
+mod adoc_table;
 mod code;
 mod doc;
 mod explorer;
 mod md;
 mod mermaid;
+mod table;
 
 use doc::{DLine, Doc, layout, normalize_anchor};
 use explorer::{Tree, is_doc};
@@ -79,7 +82,7 @@ fn load(path: &Path) -> Result<Doc, String> {
         .unwrap_or("")
         .to_lowercase();
     Ok(if matches!(ext.as_str(), "adoc" | "asciidoc" | "asc") {
-        adoc::parse(&src)
+        adoc::parse(&src, path.parent().unwrap_or(Path::new(".")))
     } else {
         md::parse(&src)
     })
@@ -611,9 +614,16 @@ impl App {
         };
         self.tree_w = tarea.map_or(0, |a| a.width);
         self.height = docr.height as usize;
-        let gutter = self.lines.len().max(1).to_string().len() + 1;
+        let digits = |n: usize| n.max(1).to_string().len() + 1;
+        let text_width = |g: usize| (docr.width as usize).saturating_sub(g + 1).max(10);
+        let mut gutter = digits(self.lines.len());
+        self.relayout(text_width(gutter));
+        // the line count is only known after layout, so a wider number column needs one more pass
+        if digits(self.lines.len()) != gutter {
+            gutter = digits(self.lines.len());
+            self.relayout(text_width(gutter));
+        }
         self.gutter = gutter;
-        self.relayout((docr.width as usize).saturating_sub(gutter + 1).max(10));
         let sel_gutter = Style::default()
             .bg(Color::Rgb(58, 62, 78))
             .fg(Color::Rgb(200, 200, 215));

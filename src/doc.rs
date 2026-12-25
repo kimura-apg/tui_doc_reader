@@ -1,6 +1,8 @@
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::table::{Table, table_lines};
+
 #[derive(Clone)]
 pub struct Seg {
     pub text: String,
@@ -18,7 +20,7 @@ pub enum Kind {
     Wrap,
     NoWrap,
     Rule(char),
-    Table { rows: Vec<Vec<Vec<Seg>>>, header: bool },
+    Table(Table),
 }
 
 pub struct Block {
@@ -187,70 +189,13 @@ fn wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
     }
 }
 
-fn table_lines(rows: &[Vec<Vec<Seg>>], header: bool, prefix: &str, width: usize, bi: usize, out: &mut Vec<DLine>) {
-    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    let mut widths = vec![1usize; cols];
-    for r in rows {
-        for (i, c) in r.iter().enumerate() {
-            widths[i] = widths[i].max(text_width(c));
-        }
-    }
-    let budget = width.saturating_sub(prefix.width() + 3 * cols + 1);
-    while widths.iter().sum::<usize>() > budget {
-        let (i, &w) = widths.iter().enumerate().max_by_key(|(_, w)| **w).unwrap();
-        // a wide char needs 2 cells
-        if w <= 2 {
-            break;
-        }
-        widths[i] -= 1;
-    }
-    let rule = |l: &str, m: &str, r: &str, h: &str| {
-        let body: Vec<String> = widths.iter().map(|w| h.repeat(w + 2)).collect();
-        DLine { segs: vec![Seg::new(prefix, dim()), Seg::new(format!("{l}{}{r}", body.join(m)), dim())], bg: None, block: bi }
-    };
-    out.push(rule("┌", "┬", "┐", "─"));
-    for (ri, r) in rows.iter().enumerate() {
-        let head = header && ri == 0;
-        let cells: Vec<Vec<Vec<Seg>>> = (0..cols)
-            .map(|i| {
-                let mut cell = r.get(i).cloned().unwrap_or_default();
-                if head {
-                    for s in &mut cell {
-                        s.style = s.style.add_modifier(Modifier::BOLD).fg(Color::Cyan);
-                    }
-                }
-                let tmp = Block { segs: cell, kind: Kind::Wrap, ..Block::blank("") };
-                let mut ls = vec![];
-                wrap(&tmp, widths[i], bi, &mut ls);
-                ls.into_iter().map(|l| l.segs).collect()
-            })
-            .collect();
-        let h = cells.iter().map(Vec::len).max().unwrap_or(1);
-        let fill = |s: Style| if head { s.bg(Color::Indexed(238)) } else { s };
-        for k in 0..h {
-            let mut segs = vec![Seg::new(prefix, dim()), Seg::new("│", dim()), Seg::new(" ", fill(dim()))];
-            for i in 0..cols {
-                let cell = cells[i].get(k).cloned().unwrap_or_default();
-                let pad = widths[i].saturating_sub(text_width(&cell));
-                segs.extend(cell.into_iter().map(|s| Seg { style: fill(s.style), ..s }));
-                segs.push(Seg::new(spaces(pad + 1), fill(dim())));
-                if i + 1 < cols {
-                    segs.push(Seg::new("│ ", fill(dim())));
-                }
-            }
-            segs.push(Seg::new("│", dim()));
-            out.push(DLine { segs, bg: None, block: bi });
-        }
-        if head && rows.len() > 1 {
-            out.push(rule("╞", "╪", "╡", "═"));
-        }
-    }
-    out.push(rule("└", "┴", "┘", "─"));
+pub fn layout(doc: &Doc, width: usize) -> Vec<DLine> {
+    layout_blocks(&doc.blocks, width)
 }
 
-pub fn layout(doc: &Doc, width: usize) -> Vec<DLine> {
+pub fn layout_blocks(blocks: &[Block], width: usize) -> Vec<DLine> {
     let mut out = vec![];
-    for (bi, b) in doc.blocks.iter().enumerate() {
+    for (bi, b) in blocks.iter().enumerate() {
         match &b.kind {
             Kind::Rule(c) => out.push(DLine {
                 segs: vec![Seg::new(c.to_string().repeat(width), dim())],
@@ -263,33 +208,8 @@ pub fn layout(doc: &Doc, width: usize) -> Vec<DLine> {
                 out.push(DLine { segs, bg: b.bg, block: bi });
             }
             Kind::Wrap => wrap(b, width, bi, &mut out),
-            Kind::Table { rows, header } => table_lines(rows, *header, &b.prefix, width, bi, &mut out),
+            Kind::Table(t) => table_lines(t, &b.prefix, width, bi, &mut out),
         }
     }
     out
-}
-
-pub fn render_table(rows: Vec<Vec<Vec<Seg>>>, header: bool, prefix: &str) -> Vec<Block> {
-    if rows.iter().all(|r| r.is_empty()) {
-        return vec![];
-    }
-    vec![Block { kind: Kind::Table { rows, header }, ..Block::blank(prefix) }]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn header_background_stays_inside_table() {
-        let cell = |t: &str| vec![Seg::new(t, Style::default())];
-        let rows = vec![vec![cell("a"), cell("b")], vec![cell("c"), cell("d")]];
-        let lines = layout(&Doc { blocks: render_table(rows, true, "") }, 80);
-        let head = &lines[1];
-        assert!(head.bg.is_none());
-        let filled: String =
-            head.segs.iter().filter(|s| s.style.bg.is_some()).map(|s| s.text.as_str()).collect();
-        assert_eq!(filled, " a │ b ");
-        assert_eq!(head.segs.iter().map(|s| s.text.as_str()).collect::<String>(), "│ a │ b │");
-    }
 }

@@ -1,5 +1,6 @@
 use crate::code::code_blocks;
 use crate::doc::*;
+use crate::table::render_table;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
