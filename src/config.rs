@@ -5,13 +5,15 @@ pub struct Config {
     pub wrap: bool,
     pub tree: bool,
     pub images: bool,
+    /// `mermaid = "image"`, as opposed to `"ascii"`
+    pub mermaid_image: bool,
     pub insert_numbers: bool,
     pub heading_font: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { wrap: true, tree: false, images: true, insert_numbers: true, heading_font: None }
+        Config { wrap: true, tree: false, images: true, mermaid_image: true, insert_numbers: true, heading_font: None }
     }
 }
 
@@ -28,6 +30,7 @@ fn parse(src: &str) -> (Config, Vec<usize>) {
             ("wrap", Ok(v)) => config.wrap = v,
             ("tree", Ok(v)) => config.tree = v,
             ("images", Ok(v)) => config.images = v,
+            ("mermaid", _) if matches!(value, "\"ascii\"" | "\"image\"") => config.mermaid_image = value == "\"image\"",
             ("insert_numbers", Ok(v)) => config.insert_numbers = v,
             ("heading_font", _) if value.len() > 2 && value.starts_with('"') && value.ends_with('"') => {
                 config.heading_font = Some(value[1..value.len() - 1].to_string());

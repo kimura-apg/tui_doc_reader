@@ -246,8 +246,9 @@ impl App {
                 self.tree_visible = config.tree && self.tree.is_some() || self.path.is_dir();
                 self.tree_focus &= self.tree_visible;
             }
-            SettingStep::Changed(Key::Images) => {
+            SettingStep::Changed(Key::Images | Key::Mermaid) => {
                 heading::set_enabled(config.images);
+                heading::set_diagrams(config.mermaid_image);
                 self.width = 0;
                 let parked = self.tabs.iter_mut().filter_map(|t| t.editor.as_mut());
                 parked.chain(self.editor.as_mut()).for_each(Editor::invalidate);
@@ -299,7 +300,7 @@ impl App {
             .iter()
             .map(|l| match self.doc.blocks.get(l.block).map(|b| &b.kind) {
                 // diagrams do not show their source text line for line
-                Some(Kind::Fixed) => String::new(),
+                Some(Kind::Diagram(_)) => String::new(),
                 _ => l.segs.iter().map(|s| s.text.as_str()).collect(),
             })
             .collect();
@@ -1761,13 +1762,14 @@ fn main() -> std::io::Result<()> {
         }
     };
     let (config, warning) = config::load();
-    let images = config.images;
+    let (images, diagrams) = (config.images, config.mermaid_image);
     let font = config.heading_font.clone();
     app.apply(config);
     app.status = warning.or_else(completion::auto_setup).unwrap_or_default();
     let mut term = ratatui::init();
     // prepared even when off, so the settings screen can turn it on
     heading::set_enabled(images);
+    heading::set_diagrams(diagrams);
     if let Some(message) = heading::init(font.as_deref()).filter(|_| images) {
         app.status = message;
     }

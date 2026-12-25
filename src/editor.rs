@@ -1680,6 +1680,7 @@ impl Editor {
                     for l in self.rendered(i) {
                         let mut spans = vec![bar.clone()];
                         spans.extend(l.segs.iter().map(|s| Span::styled(s.text.clone(), s.style)));
+                        spans.extend(l.big.map(|(image, part)| image_span(image, part)));
                         lines.push(Line::from(spans));
                         rows.push((i, usize::MAX));
                     }

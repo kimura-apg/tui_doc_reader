@@ -20,15 +20,17 @@ pub enum Key {
     Wrap,
     Tree,
     Images,
+    Mermaid,
     InsertNumbers,
     HeadingFont,
 }
 
 /// (section shown above the item, item, label, file key, explanation)
-const ITEMS: [(&str, Key, &str, &str, &str); 5] = [
+const ITEMS: [(&str, Key, &str, &str, &str); 6] = [
     ("表示", Key::Wrap, "画面内に折り返す", "wrap", "起動時の表示。OFF は横スクロール表示"),
     ("", Key::Tree, "開くときにツリーを表示", "tree", "ファイルを開いたときも左ペインを出す"),
     ("", Key::Images, "見出しを大きく表示", "images", "Ghostty / kitty で見出し 1〜3 を大きく描く"),
+    ("", Key::Mermaid, "Mermaid を画像で表示", "mermaid", "Ghostty / kitty で画像にする。OFF は文字で描く (ascii)"),
     ("編集", Key::InsertNumbers, "INSERT の行番号", "insert_numbers", "INSERT 中も行番号を出す"),
     ("フォント", Key::HeadingFont, "見出しのフォント", "heading_font", "フォントファイルのパス。空なら自動。次の起動から反映"),
 ];
@@ -61,6 +63,7 @@ impl Settings {
             Key::Wrap => Some(&mut config.wrap),
             Key::Tree => Some(&mut config.tree),
             Key::Images => Some(&mut config.images),
+            Key::Mermaid => Some(&mut config.mermaid_image),
             Key::InsertNumbers => Some(&mut config.insert_numbers),
             Key::HeadingFont => None,
         }
@@ -98,7 +101,11 @@ impl Settings {
             return Step::Stay;
         };
         *flag = if reset { Self::flag(&mut fallback, key).is_some_and(|f| *f) } else { !*flag };
-        let value = flag.to_string();
+        let value = match key {
+            Key::Mermaid if *flag => "\"image\"".into(),
+            Key::Mermaid => "\"ascii\"".into(),
+            _ => flag.to_string(),
+        };
         self.store(name, Some(value), next, key)
     }
 

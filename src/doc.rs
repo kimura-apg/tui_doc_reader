@@ -8,6 +8,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::heading::{self, Image};
+use crate::mermaid;
 use crate::table::{Table, UNBOUNDED, table_lines};
 
 #[derive(Clone)]
@@ -26,12 +27,12 @@ impl Seg {
 pub enum Kind {
     Wrap,
     NoWrap,
-    /// drawn art that would break if wrapped
-    Fixed,
     Rule(char),
     Table(Table),
     /// wraps like `Wrap`, and may be drawn large
     Heading(u8),
+    /// Mermaid source, drawn as a picture or as text art
+    Diagram(String),
 }
 
 pub struct Block {
@@ -238,6 +239,20 @@ fn hard_wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
     out.push(DLine { big: None, segs, bg: b.bg, block: bi });
 }
 
+fn diagram_lines(src: &str, b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
+    let prefix = Seg::new(b.prefix.clone(), dim());
+    if let Some(image) = heading::diagram(src, width.saturating_sub(b.prefix.width())) {
+        for row in 0..image.rows {
+            out.push(DLine { big: Some((image, row)), segs: vec![], bg: None, block: bi });
+        }
+        return;
+    }
+    let style = Style::default().fg(Color::Rgb(140, 220, 200));
+    for line in mermaid::ascii(src).unwrap_or_default() {
+        out.push(DLine { big: None, segs: vec![prefix.clone(), Seg::new(line, style)], bg: None, block: bi });
+    }
+}
+
 fn heading_image(b: &Block, level: u8, width: usize) -> Option<Image> {
     if b.segs.iter().any(|s| s.link.is_some()) {
         return None;
@@ -262,13 +277,14 @@ fn layout_with(blocks: &[Block], width: usize, text_width: usize, wrap_code: boo
                 block: bi,
             }),
             Kind::NoWrap if wrap_code => hard_wrap(b, width, bi, &mut out),
-            Kind::NoWrap | Kind::Fixed => {
+            Kind::NoWrap => {
                 let mut segs = vec![Seg::new(b.prefix.clone(), dim())];
                 segs.extend(b.segs.iter().cloned());
                 out.push(DLine { big: None, segs, bg: b.bg, block: bi });
             }
             Kind::Wrap => wrap(b, text_width, bi, &mut out),
             Kind::Table(t) => table_lines(t, &b.prefix, text_width, bi, &mut out),
+            Kind::Diagram(src) => diagram_lines(src, b, width, bi, &mut out),
             Kind::Heading(level) => match heading_image(b, *level, width) {
                 Some(image) => {
                     for row in 0..image.rows {

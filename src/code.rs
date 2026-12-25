@@ -14,14 +14,8 @@ static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 pub fn code_blocks(lang: &str, code: &str, indent: &str) -> Vec<Block> {
     let lang = lang.trim();
-    if lang.eq_ignore_ascii_case("mermaid") {
-        if let Some(lines) = mermaid::render(code) {
-            let style = Style::default().fg(Color::Rgb(140, 220, 200));
-            return lines
-                .into_iter()
-                .map(|l| Block { kind: Kind::Fixed, ..Block::nowrap(indent, vec![Seg::new(l, style)], None) })
-                .collect();
-        }
+    if lang.eq_ignore_ascii_case("mermaid") && mermaid::ascii(code).is_some() {
+        return vec![Block { kind: Kind::Diagram(code.to_string()), ..Block::blank(indent) }];
     }
     let ss = &*SYNTAXES;
     let syn = ss.find_syntax_by_token(lang).unwrap_or_else(|| ss.find_syntax_plain_text());

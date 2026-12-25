@@ -1,4 +1,4 @@
-//! Large headings as images, placed with kitty's Unicode placeholders so they scroll like text.
+//! Large headings and diagrams as images, placed with kitty's Unicode placeholders so they scroll like text.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -14,7 +14,24 @@ const EDIT_ID: u32 = FIRST_ID - 1;
 const PLACEHOLDER: char = '\u{10EEEE}';
 // kitty's row/column diacritics for 0, 1 and 2
 const ROWS: u8 = 2;
-const DIACRITICS: [char; 3] = ['\u{0305}', '\u{030D}', '\u{030E}'];
+const DIACRITICS: [char; 64] = {
+    let codes: [u32; 64] = [
+        0x305, 0x30D, 0x30E, 0x310, 0x312, 0x33D, 0x33E, 0x33F, 0x346, 0x34A, 0x34B, 0x34C, 0x350, 0x351, 0x352, 0x357,
+        0x35B, 0x363, 0x364, 0x365, 0x366, 0x367, 0x368, 0x369, 0x36A, 0x36B, 0x36C, 0x36D, 0x36E, 0x36F, 0x483, 0x484,
+        0x485, 0x486, 0x487, 0x592, 0x593, 0x594, 0x595, 0x597, 0x598, 0x599, 0x59C, 0x59D, 0x59E, 0x59F, 0x5A0, 0x5A1,
+        0x5A8, 0x5A9, 0x5AB, 0x5AC, 0x5AF, 0x5C4, 0x610, 0x611, 0x612, 0x613, 0x614, 0x615, 0x616, 0x617, 0x657, 0x658,
+    ];
+    let mut marks = [' '; 64];
+    let mut i = 0;
+    while i < 64 {
+        marks[i] = match char::from_u32(codes[i]) {
+            Some(c) => c,
+            None => ' ',
+        };
+        i += 1;
+    }
+    marks
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Image {
@@ -24,7 +41,8 @@ pub struct Image {
 }
 
 struct Renderer {
-    font: FontVec,
+    /// headings need it; diagrams bring their own
+    font: Option<FontVec>,
     cell: (u32, u32),
     state: Mutex<State>,
 }
@@ -40,9 +58,14 @@ struct State {
 
 static RENDERER: OnceLock<Renderer> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static DIAGRAMS: AtomicBool = AtomicBool::new(true);
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub fn set_diagrams(on: bool) {
+    DIAGRAMS.store(on, Ordering::Relaxed);
 }
 
 fn renderer() -> Option<&'static Renderer> {
@@ -85,11 +108,10 @@ pub fn init(font: Option<&str>) -> Option<String> {
         return None;
     }
     let cell = (u32::from(size.width / size.columns), u32::from(size.height / size.rows));
-    let Some(font) = load_font(font) else {
-        return Some("見出し用のフォントが読めないため通常表示にします (設定 heading_font)".into());
-    };
+    let font = load_font(font);
+    let problem = font.is_none().then(|| "見出し用のフォントが読めないため通常表示にします (設定 heading_font)".into());
     let _ = RENDERER.set(Renderer { font, cell, state: Mutex::default() });
-    None
+    problem
 }
 
 fn base64(data: &[u8]) -> String {
@@ -172,14 +194,15 @@ fn rasterize(font: &FontVec, text: &str, level: u8, cell: (u32, u32), max_cols: 
     Some((pixels, cols, rows))
 }
 
-fn transmit(id: u32, pixels: &[u8], size: (u32, u32), cols: u16, rows: u8) -> String {
-    let data = base64(pixels);
+/// `format` is kitty's `f=` key with the pixel size raw data needs.
+fn transmit(id: u32, bytes: &[u8], format: &str, cols: u16, rows: u8) -> String {
+    let data = base64(bytes);
     let mut out = String::new();
     let chunks = data.len().div_ceil(4096);
     for (i, chunk) in data.as_bytes().chunks(4096).enumerate() {
         out.push_str("\x1b_G");
         if i == 0 {
-            out.push_str(&format!("a=T,U=1,q=2,f=32,i={id},s={},v={},c={cols},r={rows},", size.0, size.1));
+            out.push_str(&format!("a=T,U=1,q=2,{format},i={id},c={cols},r={rows},"));
         }
         out.push_str(&format!("m={};", u8::from(i + 1 < chunks)));
         out.push_str(&String::from_utf8_lossy(chunk));
@@ -198,12 +221,48 @@ pub fn image(text: &str, level: u8, max_cols: usize) -> Option<Image> {
     if let Some(&found) = state.cache.get(&key) {
         return found;
     }
-    let image = rasterize(&r.font, text, level, r.cell, max_cols).map(|(pixels, cols, rows)| {
+    let image = rasterize(r.font.as_ref()?, text, level, r.cell, max_cols).map(|(pixels, cols, rows)| {
         let id = FIRST_ID + state.count;
         state.count += 1;
         let size = (u32::from(cols) * r.cell.0, u32::from(rows) * r.cell.1);
-        state.pending.push(transmit(id, &pixels, size, cols, rows));
+        state.pending.push(transmit(id, &pixels, &format!("f=32,s={},v={}", size.0, size.1), cols, rows));
         Image { id, cols, rows }
+    });
+    state.cache.insert(key, image);
+    image
+}
+
+/// Cells for a `width` x `height` pixel picture, shrunk to fit the screen and the row marks.
+fn fit((width, height): (u32, u32), cell: (u32, u32), max_cols: usize) -> (u16, u8) {
+    let limit = DIACRITICS.len() as u32;
+    let mut cols = width.div_ceil(cell.0).clamp(1, max_cols as u32);
+    let mut rows = (cols * cell.0 * height).div_ceil(width.max(1) * cell.1).max(1);
+    if rows > limit {
+        cols = (limit * cell.1 * width / (height * cell.0)).clamp(1, cols);
+        rows = limit;
+    }
+    (cols as u16, rows as u8)
+}
+
+/// Picture of a Mermaid diagram, or `None` to show it as text.
+pub fn diagram(source: &str, max_cols: usize) -> Option<Image> {
+    let r = RENDERER.get().filter(|_| DIAGRAMS.load(Ordering::Relaxed))?;
+    if max_cols == 0 {
+        return None;
+    }
+    let mut state = r.state.lock().ok()?;
+    let key = (source.to_string(), 0, max_cols);
+    if let Some(&found) = state.cache.get(&key) {
+        return found;
+    }
+    // diagram text comes out about as large as terminal text: 16px on a 0.6em cell
+    let image = crate::mermaid::png(source, r.cell.0 as f32 / 9.6).and_then(|png| {
+        let side = |at: usize| Some(u32::from_be_bytes(png.get(at..at + 4)?.try_into().ok()?));
+        let (cols, rows) = fit((side(16)?, side(20)?), r.cell, max_cols);
+        let id = FIRST_ID + state.count;
+        state.count += 1;
+        state.pending.push(transmit(id, &png, "f=100", cols, rows));
+        Some(Image { id, cols, rows })
     });
     state.cache.insert(key, image);
     image
@@ -220,27 +279,28 @@ pub fn editing(text: &str, before: &str, level: u8, max_cols: usize) -> Option<(
         "" => (format!("見出し {level}"), true),
         _ => (text.to_string(), false),
     };
+    let font = r.font.as_ref()?;
     let mut state = r.state.lock().ok()?;
     let key = (text.to_string(), level, max_cols);
     if state.editing.as_ref().is_none_or(|(k, _)| *k != key) {
-        let image = rasterize(&r.font, &shown, level, r.cell, max_cols).map(|(mut pixels, cols, rows)| {
+        let image = rasterize(font, &shown, level, r.cell, max_cols).map(|(mut pixels, cols, rows)| {
             if faint {
                 pixels.chunks_mut(4).for_each(|p| p[3] /= 3);
             }
             let size = (u32::from(cols) * r.cell.0, u32::from(rows) * r.cell.1);
-            state.edit_pending = Some(transmit(EDIT_ID, &pixels, size, cols, rows));
+            state.edit_pending = Some(transmit(EDIT_ID, &pixels, &format!("f=32,s={},v={}", size.0, size.1), cols, rows));
             Image { id: EDIT_ID, cols, rows }
         });
         state.editing = Some((key, image));
     }
     let image = state.editing.as_ref()?.1?;
-    Some((image, column(&r.font, text, before, level, r.cell, max_cols)))
+    Some((image, column(font, text, before, level, r.cell, max_cols)))
 }
 
 /// The text of one row of an image; its foreground colour must be `Rgb` of the id's bytes.
 pub fn placeholder(row: u8, cols: u16) -> String {
     let mut out = String::from(PLACEHOLDER);
-    out.push(DIACRITICS[usize::from(row).min(2)]);
+    out.push(DIACRITICS[usize::from(row).min(DIACRITICS.len() - 1)]);
     out.push(DIACRITICS[0]);
     out.extend(std::iter::repeat_n(PLACEHOLDER, usize::from(cols.saturating_sub(1))));
     out
@@ -276,6 +336,13 @@ pub fn cleanup(out: &mut impl Write) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_fit_the_screen_and_the_row_marks() {
+        assert_eq!(fit((200, 100), (10, 20), 80), (20, 5));
+        assert_eq!(fit((2000, 1000), (10, 20), 80), (80, 20));
+        assert_eq!(fit((1000, 4000), (10, 20), 100), (32, 64));
+    }
 
     #[test]
     fn encodes_and_draws() {

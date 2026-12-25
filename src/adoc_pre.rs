@@ -173,7 +173,7 @@ impl Preprocessor {
         let dir = self.attrs.get("imagesdir").map_or("", String::as_str);
         let path = base.join(dir).join(self.substitute(target)).with_extension("mmd");
         let src = std::fs::read_to_string(path).ok()?;
-        crate::mermaid::render(&src)?;
+        crate::mermaid::ascii(&src)?;
         let alt = attrs.split(',').next().unwrap_or("").trim_matches('"');
         let title = (!alt.is_empty()).then(|| format!(".{alt}"));
         let block = ["[mermaid]", "----"].into_iter().map(String::from);
