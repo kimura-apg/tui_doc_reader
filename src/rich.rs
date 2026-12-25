@@ -30,6 +30,8 @@ pub struct Row {
     pub items: Vec<Item>,
     pub regions: Vec<Region>,
     pub bg: Option<Color>,
+    /// heading level of the source line, and whether this row starts it
+    pub heading: Option<(u8, bool)>,
 }
 
 pub struct Mark {
@@ -334,7 +336,7 @@ impl Builder<'_> {
             let end = if n < rest.len() { rest[n].start } else { to };
             let first = lead.len();
             lead.extend_from_slice(&rest[..n]);
-            self.view.rows.push(Row { items: lead, regions: vec![Region { from: start, to: end, first, len: n }], bg });
+            self.view.rows.push(Row { items: lead, regions: vec![Region { from: start, to: end, first, len: n }], bg, heading: None });
             self.view.kinds.push(kind);
             rest = &rest[n..];
             start = end;
@@ -375,7 +377,13 @@ impl Builder<'_> {
             skip = m.len;
         }
         let items = self.inline(from + skip, to, style);
+        let top = self.view.rows.len();
         self.flow(prefix, items, from + skip, to, None, Kind::Text);
+        if level > 0 && skip == level + 1 {
+            for (n, row) in self.view.rows[top..].iter_mut().enumerate() {
+                row.heading = Some((level as u8, n == 0));
+            }
+        }
         if level <= 2 && skip == level + 1 && level > 0 {
             let rule = if level == 1 { "═" } else { "─" };
             self.decor_row(&rule.repeat(self.width), dim());
@@ -571,7 +579,18 @@ pub fn project(text: &str, adoc: bool, width: usize, raw: bool) -> View {
     builder.view
 }
 
+impl Item {
+    /// True when the character lies before source offset `at`.
+    pub fn precedes(&self, at: usize) -> bool {
+        self.start < at
+    }
+}
+
 impl Row {
+    pub fn editable(&self, r: &Region) -> &[Item] {
+        &self.items[r.first..r.first + r.len]
+    }
+
     pub fn text(&self) -> String {
         self.items.iter().map(|i| i.ch).collect()
     }

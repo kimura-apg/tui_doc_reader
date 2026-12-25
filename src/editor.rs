@@ -11,9 +11,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::doc::{DLine, image_span, layout};
+use crate::heading::{self, Image};
 use crate::rich::{Kind, View, project};
 use crate::{adoc, md};
 
@@ -256,6 +257,15 @@ fn table_template(adoc: bool, cols: usize, rows: usize) -> String {
     }
 }
 
+struct Large {
+    /// view rows the image replaces
+    rows: std::ops::Range<usize>,
+    image: Image,
+    caret: Option<usize>,
+    /// display width of the text at normal size
+    width: usize,
+}
+
 pub enum Outcome {
     Stay,
     Help,
@@ -316,6 +326,10 @@ pub struct Editor {
     raw: Option<usize>,
     width: usize,
     area: Rect,
+    /// list area of the `/` menu or form in the last draw, and its first shown item
+    menu: (Rect, usize),
+    /// (view row, text width, image width) of the large heading being typed
+    zoom: Option<(usize, usize, usize)>,
     /// columns the edited block is scrolled sideways
     shift: usize,
     /// (block, rendered line within it) for every screen row of the last draw
@@ -348,6 +362,8 @@ impl Editor {
             raw: None,
             width: 80,
             area: Rect::default(),
+            menu: (Rect::default(), 0),
+            zoom: None,
             shift: 0,
             rows: vec![],
         })
@@ -886,26 +902,55 @@ impl Editor {
         }
     }
 
+    /// Closes the `/` menu, keeping what was typed as text.
+    fn keep_literal(&mut self, text: &str) {
+        if self.cursor.is_some() {
+            self.checkpoint();
+            self.insert_str(text);
+        }
+    }
+
+    fn menu_mouse(&mut self, kind: MouseEventKind, col: u16, row: u16) {
+        let (area, skip) = self.menu;
+        let hit = area.contains((col, row).into()).then(|| skip + usize::from(row - area.y));
+        match std::mem::take(&mut self.prompt) {
+            Prompt::Slash { query, mut selected } => {
+                let found = matching(&query);
+                match kind {
+                    MouseEventKind::ScrollDown => selected = (selected + 1).min(found.len().saturating_sub(1)),
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::Down(MouseButton::Left) => match hit {
+                        Some(n) if n < found.len() => return self.run_command(COMMANDS[found[n]].2),
+                        _ => return self.keep_literal(&format!("/{query}")),
+                    },
+                    _ => {}
+                }
+                self.prompt = Prompt::Slash { query, selected };
+            }
+            Prompt::Form(mut form) => {
+                if kind == MouseEventKind::Down(MouseButton::Left) {
+                    let Some(n) = hit else { return };
+                    form.focus = n.min(1);
+                }
+                self.prompt = Prompt::Form(form);
+            }
+            other => self.prompt = other,
+        }
+    }
+
     fn slash_key(&mut self, k: KeyEvent, mut query: String, selected: usize) {
         let found = matching(&query);
         let step = |d: usize| if found.is_empty() { 0 } else { (selected + d) % found.len() };
-        // text typed after `/` that turns out not to be a command stays in the document
-        let literal = |e: &mut Self, text: String| {
-            if e.cursor.is_some() {
-                e.checkpoint();
-                e.insert_str(&text);
-            }
-        };
         let selected = match k.code {
             KeyCode::Down => step(1),
             KeyCode::Up => step(found.len().saturating_sub(1)),
             KeyCode::Enter | KeyCode::Tab => return match found.get(selected) {
                 Some(&i) => self.run_command(COMMANDS[i].2),
-                None => literal(self, format!("/{query}")),
+                None => self.keep_literal(&format!("/{query}")),
             },
-            KeyCode::Esc => return literal(self, format!("/{query}")),
-            KeyCode::Char(' ') if found.is_empty() || query.is_empty() => return literal(self, format!("/{query} ")),
-            KeyCode::Char('/') if query.is_empty() => return literal(self, "/".into()),
+            KeyCode::Esc => return self.keep_literal(&format!("/{query}")),
+            KeyCode::Char(' ') if found.is_empty() || query.is_empty() => return self.keep_literal(&format!("/{query} ")),
+            KeyCode::Char('/') if query.is_empty() => return self.keep_literal("/"),
             KeyCode::Backspace => {
                 if query.pop().is_none() {
                     return;
@@ -1121,6 +1166,9 @@ impl Editor {
     }
 
     pub fn mouse(&mut self, kind: MouseEventKind, col: u16, row: u16) {
+        if matches!(self.prompt, Prompt::Slash { .. } | Prompt::Form(_)) {
+            return self.menu_mouse(kind, col, row);
+        }
         match kind {
             MouseEventKind::ScrollDown => {
                 self.scroll += 3;
@@ -1136,6 +1184,11 @@ impl Editor {
                 self.follow = true;
                 let x = (col.saturating_sub(self.area.x + 2)) as usize + self.shift;
                 if self.cursor.is_some() && block == self.sel {
+                    // a large glyph covers more cells than the text it stands for
+                    let x = match self.zoom {
+                        Some((row, text, image)) if row == line && image > 0 => x * text / image,
+                        _ => x,
+                    };
                     self.cursor = self.view().offset_at(line, x).or(self.cursor);
                     return;
                 }
@@ -1184,6 +1237,30 @@ impl Editor {
         format!(" 編集 {}/{}{mark}  {keys}", self.sel + 1, self.source.chunks.len())
     }
 
+    /// The heading around the cursor as an image, when the terminal can show one.
+    fn large_heading(&self, view: &View, at: usize) -> Option<Large> {
+        let (row, _) = view.caret(at);
+        let (level, _) = view.rows.get(row)?.heading?;
+        let start = (0..=row).rev().find(|&n| view.rows[n].heading.is_some_and(|h| h.1))?;
+        let end = (start + 1..view.rows.len()).find(|&n| view.rows[n].heading.is_none_or(|h| h.1)).unwrap_or(view.rows.len());
+        if view.marks.iter().any(|m| m.url.is_some()) {
+            return None;
+        }
+        let (mut text, mut before) = (String::new(), String::new());
+        for (n, r) in view.rows[start..end].iter().enumerate() {
+            for region in &r.regions {
+                for item in r.editable(region) {
+                    text.push(item.ch);
+                    if start + n < row || start + n == row && item.precedes(at) {
+                        before.push(item.ch);
+                    }
+                }
+            }
+        }
+        let (image, col) = heading::editing(&text, &before, level, self.width)?;
+        Some(Large { rows: start..end, image, caret: Some(usize::from(col)), width: text.width() })
+    }
+
     pub fn draw(&mut self, f: &mut Frame, area: Rect) {
         self.area = area;
         let width = (area.width as usize).saturating_sub(3).max(10);
@@ -1196,6 +1273,7 @@ impl Editor {
         let mut focus = (0, 0);
         let mut caret = None;
         let mut shift = 0;
+        self.zoom = None;
         for i in 0..self.source.chunks.len() {
             let selected = i == self.sel;
             let editing = self.cursor.filter(|_| selected);
@@ -1211,8 +1289,25 @@ impl Editor {
                 let (row, x) = view.caret(at);
                 // wide tables shift sideways to keep the cursor on screen
                 shift = (x + 1).saturating_sub(width);
-                caret = Some((top + row, x - shift));
+                let big = self.large_heading(&view, at);
                 for (n, r) in view.rows.iter().enumerate() {
+                    if let Some(h) = big.as_ref().filter(|h| h.rows.contains(&n)) {
+                        if n == h.rows.start {
+                            for part in 0..h.image.rows {
+                                lines.push(Line::from(vec![bar.clone(), image_span(h.image, part)]).style(back));
+                                rows.push((i, n));
+                            }
+                            self.zoom = Some((n, h.width, usize::from(h.image.cols)));
+                            if let Some(col) = h.caret {
+                                caret = Some((lines.len() - 1, col));
+                                shift = 0;
+                            }
+                        }
+                        continue;
+                    }
+                    if n == row {
+                        caret = Some((lines.len(), x - shift));
+                    }
                     let mut spans = vec![bar.clone()];
                     let mut text = String::new();
                     let mut current = Style::default();
@@ -1252,7 +1347,8 @@ impl Editor {
                 let source = self.source.chunks[i].text.clone();
                 let rendered = self.rendered(i);
                 if rendered.is_empty() {
-                    let raw = if source.is_empty() { "(空のブロック)".to_string() } else { source.replace('\n', " ") };
+                    // hidden-only blocks (attributes, comments) still show their source
+                    let raw = source.replace('\n', " ");
                     lines.push(Line::from(vec![bar.clone(), Span::styled(raw, crate::doc::dim())]));
                     rows.push((i, 0));
                 }
@@ -1278,7 +1374,8 @@ impl Editor {
 
         let height = area.height as usize;
         if self.follow {
-            let (top, bottom) = caret.map_or(focus, |(y, _)| (y, y + 1));
+            let above = usize::from(self.zoom.is_some());
+            let (top, bottom) = caret.map_or(focus, |(y, _)| (y.saturating_sub(above), y + 1));
             if top < self.scroll {
                 self.scroll = top;
             } else if bottom > self.scroll + height {
@@ -1288,52 +1385,105 @@ impl Editor {
         self.scroll = self.scroll.min(lines.len().saturating_sub(1));
         self.rows = rows.into_iter().skip(self.scroll).take(height).collect();
         self.shift = shift;
+        // the typed `/query` sits in the text at the cursor
+        if let (Prompt::Slash { query, .. }, Some((y, x))) = (&self.prompt, caret) {
+            // splitting an image row would break it
+            let x = if self.zoom.is_some() { usize::MAX - 2 } else { x };
+            insert_span(&mut lines[y], x + 2, Span::styled(format!("/{query}"), Style::default().fg(Color::Yellow)));
+        }
+        let anchor = caret.map_or((focus.0, 0), |(y, x)| {
+            let typed = match &self.prompt {
+                Prompt::Slash { query, .. } => query.width() + 1,
+                _ => 0,
+            };
+            (y, x + typed)
+        });
         let visible: Vec<Line> = lines.into_iter().skip(self.scroll).take(height).collect();
         f.render_widget(Paragraph::new(visible), area);
 
-        let selected_bg = Style::default().bg(Color::Rgb(70, 90, 140));
-        let popup = |f: &mut Frame, title: &str, items: Vec<Line>, w: u16, at: usize| {
-            let w = w.min(area.width);
-            let h = (items.len() as u16 + 2).min(area.height);
-            let popup = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
-            let skip = (at + 1).saturating_sub(h.saturating_sub(2) as usize) as u16;
-            crate::doc::clear_popup(f, popup);
-            f.render_widget(Paragraph::new(items).scroll((skip, 0)).block(Block::default().borders(Borders::ALL).title(title.to_string())), popup);
-        };
-        if let Prompt::Slash { query, selected } = &self.prompt {
-            let mut items: Vec<Line> = matching(query)
-                .into_iter()
-                .enumerate()
-                .map(|(n, i)| {
-                    let style = if n == *selected { selected_bg } else { Style::default() };
-                    Line::styled(format!(" /{:<9}{}", COMMANDS[i].0, COMMANDS[i].1), style)
-                })
-                .collect();
-            if items.is_empty() {
-                items.push(Line::styled(" 該当なし (Enter で文字として入力)", crate::doc::dim()));
-            }
-            popup(f, &format!(" /{query} "), items, 40, *selected);
-        } else if let Prompt::Form(form) = &self.prompt {
-            let items: Vec<Line> = form
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(n, (label, value))| {
-                    let style = if n == form.focus { selected_bg } else { Style::default() };
-                    let cursor = if n == form.focus { "▏" } else { "" };
-                    Line::styled(format!(" {label}: {value}{cursor}"), style)
-                })
-                .collect();
-            let title = if form.kind == FormKind::Table { " 表 (Tab で切替 / Enter) " } else { " リンク (Tab で切替 / Enter) " };
-            popup(f, title, items, 60, form.focus);
-        } else if let Some((y, x)) = caret
-            && y >= self.scroll
-            && y - self.scroll < height
+        let cursor = caret.map(|_| anchor).filter(|&(y, _)| y >= self.scroll && y - self.scroll < height);
+        if let Some((y, x)) = cursor
+            && matches!(self.prompt, Prompt::None | Prompt::Slash { .. })
         {
             // the terminal places the IME candidate window at this cursor
             f.set_cursor_position((area.x + 2 + x as u16, area.y + (y - self.scroll) as u16));
         }
+        self.draw_menu(f, area, anchor);
     }
+
+    /// Drops the `/` menu or form just below the cursor, or above it when there is more room there.
+    fn draw_menu(&mut self, f: &mut Frame, area: Rect, (y, x): (usize, usize)) {
+        let selected_bg = Style::default().bg(Color::Rgb(70, 90, 140));
+        let (items, at, title, width): (Vec<Line>, usize, &str, u16) = match &self.prompt {
+            Prompt::Slash { query, selected } => {
+                let mut items: Vec<Line> = matching(query)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, i)| {
+                        let style = if n == *selected { selected_bg } else { Style::default() };
+                        let pad = 16usize.saturating_sub(COMMANDS[i].1.width());
+                        Line::styled(format!(" /{:<9}{}{}", COMMANDS[i].0, COMMANDS[i].1, crate::doc::spaces(pad)), style)
+                    })
+                    .collect();
+                if items.is_empty() {
+                    items.push(Line::styled(" 該当なし", crate::doc::dim()));
+                }
+                (items, *selected, "", 30)
+            }
+            Prompt::Form(form) => {
+                let items = form
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (label, value))| {
+                        let style = if n == form.focus { selected_bg } else { Style::default() };
+                        let cursor = if n == form.focus { "▏" } else { "" };
+                        Line::styled(format!(" {label}: {value}{cursor}"), style)
+                    })
+                    .collect();
+                let title = if form.kind == FormKind::Table { " 表 " } else { " リンク " };
+                (items, form.focus, title, 44)
+            }
+            _ => return,
+        };
+        let row = area.y + y.saturating_sub(self.scroll).min(usize::from(area.height.saturating_sub(1))) as u16;
+        let below = area.bottom().saturating_sub(row + 1);
+        let above = row - area.y;
+        let wanted = items.len() as u16 + 2;
+        let under = below >= wanted || below >= above;
+        let h = wanted.min(if under { below } else { above });
+        let w = width.min(area.width);
+        let left = (area.x + 2 + x as u16).min(area.right() - w);
+        let popup = Rect::new(left, if under { row + 1 } else { row - h }, w, h);
+        let inner = usize::from(h.saturating_sub(2));
+        let skip = (at + 1).saturating_sub(inner);
+        let block = Block::default().borders(Borders::ALL).border_style(crate::doc::dim()).title(title);
+        self.menu = (block.inner(popup), skip);
+        crate::doc::clear_popup(f, popup);
+        f.render_widget(Paragraph::new(items).scroll((skip as u16, 0)).block(block), popup);
+    }
+}
+
+/// Puts `span` at display column `col`, pushing the rest of the line right.
+fn insert_span(line: &mut Line<'static>, col: usize, span: Span<'static>) {
+    let mut left = col;
+    for i in 0..line.spans.len() {
+        let width = line.spans[i].content.width();
+        if left < width {
+            let mut used = 0;
+            let at = line.spans[i].content.char_indices().find(|(_, c)| {
+                used += c.width().unwrap_or(0);
+                used > left
+            });
+            let at = at.map_or(line.spans[i].content.len(), |(n, _)| n);
+            let head = Span::styled(line.spans[i].content[..at].to_string(), line.spans[i].style);
+            let tail = Span::styled(line.spans[i].content[at..].to_string(), line.spans[i].style);
+            line.spans.splice(i..=i, [head, span, tail]);
+            return;
+        }
+        left -= width;
+    }
+    line.spans.push(span);
 }
 
 #[cfg(test)]
@@ -1464,6 +1614,20 @@ mod tests {
             type_text(&mut e, "v");
             assert_eq!(e.source.serialize(), want);
         }
+    }
+
+    #[test]
+    fn slash_menu_opens_at_the_cursor_and_takes_clicks() {
+        let mut e = editing("menu.md", "abc\n");
+        type_text(&mut e, " /h");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+        term.draw(|f| e.draw(f, f.area())).unwrap();
+        let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("abc /h"), "{screen}");
+        // text starts at column 2, so the menu hangs under the cursor after "abc /h"
+        assert_eq!((e.menu.0.x, e.menu.0.y), (9, 2));
+        e.mouse(MouseEventKind::Down(MouseButton::Left), 10, 3);
+        assert_eq!(e.source.serialize(), "## abc \n");
     }
 
     #[test]

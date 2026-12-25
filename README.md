@@ -168,7 +168,7 @@ images = true # false keeps headings at the normal size
 # heading_font = "/path/to/font.otf"
 ```
 
-In Ghostty and kitty (outside tmux), heading levels 1 to 3 are drawn larger, as images. Other terminals, headings containing links or characters missing from the font, and the line being edited use normal text. The font is Hiragino on macOS and whatever `fc-match` returns for a bold Japanese sans elsewhere; over SSH it is looked up on the remote machine.
+In Ghostty and kitty (outside tmux), heading levels 1 to 3 are drawn larger, as images. Other terminals, headings containing links or characters missing from the font use normal text. A heading stays large while you type it. The font is Hiragino on macOS and whatever `fc-match` returns for a bold Japanese sans elsewhere; over SSH it is looked up on the remote machine.
 
 ## Supported syntax
 

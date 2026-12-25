@@ -8,8 +8,11 @@ use std::sync::{Mutex, OnceLock};
 use ab_glyph::{Font, FontVec, Glyph, PxScale, ScaleFont, point};
 
 const FIRST_ID: u32 = 0x7D_0000;
+// the heading being typed reuses one id, so each keystroke replaces the previous bitmap
+const EDIT_ID: u32 = FIRST_ID - 1;
 const PLACEHOLDER: char = '\u{10EEEE}';
 // kitty's row/column diacritics for 0, 1 and 2
+const ROWS: u8 = 2;
 const DIACRITICS: [char; 3] = ['\u{0305}', '\u{030D}', '\u{030E}'];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +33,8 @@ struct State {
     cache: HashMap<(String, u8, usize), Option<Image>>,
     pending: Vec<String>,
     count: u32,
+    editing: Option<((String, u8, usize), Option<Image>)>,
+    edit_pending: Option<String>,
 }
 
 static RENDERER: OnceLock<Renderer> = OnceLock::new();
@@ -89,32 +94,52 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+fn advance(font: &FontVec, text: &str, size: f32) -> f32 {
+    let scaled = font.as_scaled(PxScale::from(size));
+    text.chars().map(|c| scaled.h_advance(font.glyph_id(c))).sum()
+}
+
+/// Shrinks `size` until `text` fits in `max_cols` cells.
+fn fitted(font: &FontVec, text: &str, size: f32, cell: (u32, u32), max_cols: usize) -> f32 {
+    let max_width = (max_cols as u32 * cell.0) as f32;
+    size * (max_width / advance(font, text, size)).min(1.0)
+}
+
+fn glyph_size(font: &FontVec, level: u8, cell: (u32, u32)) -> f32 {
+    // Notion draws h1, h2 and h3 at 30, 24 and 20px over a 16px body
+    let ratio = match level {
+        1 => 30.0 / 16.0,
+        2 => 24.0 / 16.0,
+        _ => 20.0 / 16.0,
+    };
+    // monospace cells are about 0.6em wide; ab_glyph sizes by ascent + descent rather than em
+    let em = cell.0 as f32 / 0.6 * ratio;
+    (em * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0)).min((ROWS as u32 * cell.1) as f32)
+}
+
+fn column(font: &FontVec, text: &str, before: &str, level: u8, cell: (u32, u32), max_cols: usize) -> u16 {
+    let size = fitted(font, text, glyph_size(font, level, cell), cell, max_cols);
+    (advance(font, before, size) / cell.0 as f32).round() as u16
+}
+
 /// RGBA bitmap `cols` x `rows` cells with `text` drawn in it, or `None` if a glyph is missing.
 fn rasterize(font: &FontVec, text: &str, level: u8, cell: (u32, u32), max_cols: usize) -> Option<(Vec<u8>, u16, u8)> {
-    let rows: u8 = if level == 1 { 3 } else { 2 };
-    let height = u32::from(rows) * cell.1;
     let color = match level {
         1 => [197, 134, 192],
         2 => [86, 182, 194],
         _ => [152, 195, 121],
     };
+    let rows = ROWS;
+    let height = u32::from(rows) * cell.1;
     if text.chars().any(|c| !c.is_whitespace() && font.glyph_id(c).0 == 0) {
         return None;
     }
-    let mut size = height as f32 * if level == 3 { 0.7 } else { 0.85 };
-    let measure = |size: f32| {
-        let scaled = font.as_scaled(PxScale::from(size));
-        text.chars().map(|c| scaled.h_advance(font.glyph_id(c))).sum::<f32>()
-    };
-    let max_width = (max_cols as u32 * cell.0) as f32;
-    let natural = measure(size);
-    if natural > max_width {
-        size *= max_width / natural;
-    }
-    let cols = (measure(size) / cell.0 as f32).ceil().clamp(1.0, max_cols as f32) as u16;
+    let size = fitted(font, text, glyph_size(font, level, cell), cell, max_cols);
+    let cols = (advance(font, text, size) / cell.0 as f32).ceil().clamp(1.0, max_cols as f32) as u16;
     let width = u32::from(cols) * cell.0;
     let scaled = font.as_scaled(PxScale::from(size));
-    let baseline = (height as f32 - scaled.height()) / 2.0 + scaled.ascent();
+    // bottom aligned, so the spare space sits above the heading
+    let baseline = height as f32 - scaled.height() + scaled.ascent();
     let mut pixels = vec![0u8; (width * height * 4) as usize];
     let mut x = 0.0;
     for c in text.chars() {
@@ -174,6 +199,26 @@ pub fn image(text: &str, level: u8, max_cols: usize) -> Option<Image> {
     image
 }
 
+/// Image of the heading being typed, and the cell column of the cursor after `before`.
+pub fn editing(text: &str, before: &str, level: u8, max_cols: usize) -> Option<(Image, u16)> {
+    let r = RENDERER.get()?;
+    if !(1..=3).contains(&level) || max_cols == 0 {
+        return None;
+    }
+    let mut state = r.state.lock().ok()?;
+    let key = (text.to_string(), level, max_cols);
+    if state.editing.as_ref().is_none_or(|(k, _)| *k != key) {
+        let image = rasterize(&r.font, text, level, r.cell, max_cols).map(|(pixels, cols, rows)| {
+            let size = (u32::from(cols) * r.cell.0, u32::from(rows) * r.cell.1);
+            state.edit_pending = Some(transmit(EDIT_ID, &pixels, size, cols, rows));
+            Image { id: EDIT_ID, cols, rows }
+        });
+        state.editing = Some((key, image));
+    }
+    let image = state.editing.as_ref()?.1?;
+    Some((image, column(&r.font, text, before, level, r.cell, max_cols)))
+}
+
 /// The text of one row of an image; its foreground colour must be `Rgb` of the id's bytes.
 pub fn placeholder(row: u8, cols: u16) -> String {
     let mut out = String::from(PLACEHOLDER);
@@ -183,9 +228,14 @@ pub fn placeholder(row: u8, cols: u16) -> String {
     out
 }
 
-/// Sends new images before the frame that refers to them.
+/// Sends new images; true if the frame that refers to them has to be drawn again.
 pub fn flush(out: &mut impl Write) -> std::io::Result<bool> {
     let Some(mut state) = RENDERER.get().and_then(|r| r.state.lock().ok()) else { return Ok(false) };
+    // the heading being typed keeps its cells, so replacing its bitmap needs no redraw
+    if let Some(escape) = state.edit_pending.take() {
+        out.write_all(escape.as_bytes())?;
+        out.flush()?;
+    }
     if state.pending.is_empty() {
         return Ok(false);
     }
@@ -198,7 +248,8 @@ pub fn flush(out: &mut impl Write) -> std::io::Result<bool> {
 
 pub fn cleanup(out: &mut impl Write) -> std::io::Result<()> {
     let Some(state) = RENDERER.get().and_then(|r| r.state.lock().ok()) else { return Ok(()) };
-    for id in FIRST_ID..FIRST_ID + state.count {
+    let edited = state.editing.as_ref().map(|_| EDIT_ID);
+    for id in (FIRST_ID..FIRST_ID + state.count).chain(edited) {
         write!(out, "\x1b_Ga=d,d=I,q=2,i={id}\x1b\\")?;
     }
     out.flush()
@@ -217,6 +268,13 @@ mod tests {
         let (pixels, cols, rows) = rasterize(&font, "見出し A", 1, (10, 20), 80).unwrap();
         assert_eq!(pixels.len(), usize::from(cols) * 10 * usize::from(rows) * 20 * 4);
         assert!(pixels.chunks(4).any(|p| p[3] > 200));
+        let wide = |level| rasterize(&font, "見出し見出し", level, (10, 20), 80).unwrap().1;
+        assert!(wide(1) > wide(2) && wide(2) > wide(3));
+        let size = (10, 20);
+        assert_eq!(column(&font, "見出し", "", 2, size, 80), 0);
+        assert_eq!(column(&font, "見出し", "見出し", 2, size, 80), rasterize(&font, "見出し", 2, size, 80).unwrap().1);
+        // six full-width glyphs at 30px on a 10px cell: about 30em-px, 18 cells
+        assert!((17..=20).contains(&wide(1)), "{}", wide(1));
         assert!(rasterize(&font, "長い見出し".repeat(20).as_str(), 2, (10, 20), 30).unwrap().1 <= 30);
     }
 }
