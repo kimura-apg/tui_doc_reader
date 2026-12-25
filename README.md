@@ -1,166 +1,168 @@
 # tdr (tui_doc_reader)
 
-Markdown / AsciiDoc を端末で綺麗に読むための TUI ビューアです。Rust 製。
+A TUI viewer for reading Markdown and AsciiDoc comfortably in the terminal. Written in Rust.
 
-- Markdown (`.md` `.markdown`) と AsciiDoc (`.adoc` `.asciidoc` `.asc`) を描画
-- コードブロックはシンタックスハイライト（syntect）
-- Mermaid の `flowchart` / `graph` と `sequenceDiagram` を ASCII アートで描画
-- リンク先へ遷移（外部 URL はブラウザ、別の md/adoc はそのファイルを表示、`#見出し` はジャンプ）
-- nvim 風の操作（hjkl、`v` / `V` / `y`、`Ctrl+o` / `Tab` で戻る・進む）
-- ディレクトリを指定すると、左ペインにファイルツリーを表示（エクスプローラー風）
-- マウス操作に対応
+The in-app messages and help are currently in Japanese.
 
-## インストール
+- Renders Markdown (`.md` `.markdown`) and AsciiDoc (`.adoc` `.asciidoc` `.asc`)
+- Syntax highlighting for code blocks (syntect)
+- Draws Mermaid `flowchart` / `graph` and `sequenceDiagram` as ASCII art
+- Follows links (external URLs open in the browser, other md/adoc files open in the viewer, `#heading` jumps)
+- nvim-style keys (hjkl, `v` / `V` / `y`, `Ctrl+o` / `Tab` for back and forward)
+- Shows an explorer-style file tree in the left pane when given a directory
+- Mouse support
 
-[Rust](https://rustup.rs/) 1.89 以降が必要です。
+## Installation
+
+Requires [Rust](https://rustup.rs/) 1.89 or later.
 
 ```sh
 cargo install --git https://github.com/kimura-apg/tui_doc_reader --locked
 ```
 
-`~/.cargo/bin/tdr` が作られます。`command not found` になる場合は、`~/.cargo/bin` を `PATH` に追加してください。
+This creates `~/.cargo/bin/tdr`. If you get `command not found`, add `~/.cargo/bin` to your `PATH`.
 
-開発する場合は、clone してからインストールします。
+For development, clone the repository and install from the clone.
 
 ```sh
 git clone https://github.com/kimura-apg/tui_doc_reader ~/Development/tui_doc_reader
 cargo install --path ~/Development/tui_doc_reader --locked
 ```
 
-アンインストールは `cargo uninstall tui_doc_reader` です。
+To uninstall, run `cargo uninstall tui_doc_reader`.
 
-## 使い方
+## Usage
 
 ```sh
-tdr README.md         # ファイルを開く（`e` で、そのファイルのあるディレクトリのツリーを表示）
-tdr docs/             # ディレクトリを開く（左にツリー、右に文書。起動時からツリー表示）
-tdr samples/index.md  # 動作確認用のサンプル
+tdr README.md         # open a file (`e` shows the tree of its directory)
+tdr docs/             # open a directory (tree on the left, document on the right)
+tdr samples/index.md  # sample documents for trying things out
 ```
 
-画面左端に行番号が出ます。選択中の行は行番号欄だけを薄くハイライトし、本文は強調しません。
+Line numbers appear on the left edge. The current line is highlighted only in the line number column, not in the text.
 
-## アップデート
+## Updating
 
 ```sh
 tdr update
 ```
 
-`~/Development/tui_doc_reader`（環境変数 `TDR_DIR` で変更可）に clone があれば、`git pull --ff-only` の後に `cargo install --path` で入れ直します。clone がなければ `cargo install --git` で最新版を入れます。`git` と `cargo` が必要です。clone に未コミットの変更があって pull できない場合は、先に退避してください。
+If a clone exists at `~/Development/tui_doc_reader` (override with the `TDR_DIR` environment variable), this runs `git pull --ff-only` and reinstalls with `cargo install --path`. Without a clone, it installs the latest version with `cargo install --git`. `git` and `cargo` are required. If uncommitted changes in the clone block the pull, set them aside first.
 
-## キーバインド
+## Key bindings
 
-### 文書ペイン
+### Document pane
 
-| キー | 動作 |
+| Key | Action |
 |---|---|
-| `j` / `k` / `↓` / `↑` | 行を下 / 上へ移動 |
-| `h` / `l` / `←` / `→` | 行内に 2 つ以上リンクがあれば前 / 次のリンクを選択。それ以外は 1 文字ずつ列移動 |
-| `0` / `$` | 行頭 / 行末へ |
-| `n` / `N` | 次 / 前のリンクがある行へ |
-| `Space` | 列カーソル位置（なければ行内の先頭）のリンクへ、選択肢なしで遷移。リンクがない行ではページ送り |
-| `Enter` | その行でできる操作をリスト表示（開く / リンクをコピー / 行をコピー） |
-| `g` / `G` | 先頭 / 末尾へ |
-| `Ctrl+d` / `Ctrl+u` | 半ページ下 / 上 |
-| `PageDown` / `PageUp` | ページ送り |
-| `Ctrl+o` | 前に戻る |
-| `Tab` (`Ctrl+i`) | 進む |
-| `v` | 文字単位の範囲選択を開始 / 解除 |
-| `V` | 行単位の範囲選択を開始 / 解除 |
-| `y` | 範囲選択をヤンク（クリップボードへコピー）。選択中のみ |
-| `Esc` | 範囲選択を解除 |
-| `q` / `Ctrl+c` | 終了 |
+| `j` / `k` / `↓` / `↑` | Move down / up one line |
+| `h` / `l` / `←` / `→` | If the line has two or more links, select the previous / next link. Otherwise move one column (scrolls sideways in horizontal scroll mode) |
+| `0` / `$` | Start / end of line (left / right edge in horizontal scroll mode) |
+| `n` / `N` | Next / previous line with a link |
+| `Space` | Follow the link at the column cursor (or the first link on the line) without a menu. Pages down on lines without links |
+| `Enter` | List the actions for the line (open / copy link / copy line) |
+| `g` / `G` | Top / bottom |
+| `Ctrl+d` / `Ctrl+u` | Half page down / up |
+| `PageDown` / `PageUp` | Page down / up |
+| `Ctrl+o` | Go back |
+| `Tab` (`Ctrl+i`) | Go forward |
+| `v` | Start / cancel character selection |
+| `V` | Start / cancel line selection |
+| `y` | Yank the selection to the clipboard (only while selecting) |
+| `Esc` | Cancel the selection |
+| `w` | Toggle between fit-to-screen and horizontal scroll |
+| `?` | Show help |
+| `q` / `Ctrl+c` | Quit |
 
-`Ctrl+i` は多くの端末で `Tab` と同じ入力になるため、進むは `Tab` で動作します。
+Most terminals send the same input for `Ctrl+i` and `Tab`, so going forward works with `Tab`.
 
-### ペイン（ディレクトリ指定時）
+### Panes (when a tree is available)
 
-| キー | 動作 |
+| Key | Action |
 |---|---|
-| `H` (`Shift+h`) | 左のツリーペインへ移動 |
-| `L` (`Shift+l`) | 右の文書ペインへ移動 |
-| `e` | 左ペインの表示 / 非表示を切り替え |
-| `w` | 画面内に収める表示 / 横スクロール表示を切り替え |
-| `?` | ヘルプを表示 |
+| `H` (`Shift+h`) | Focus the tree pane on the left |
+| `L` (`Shift+l`) | Focus the document pane on the right |
+| `e` | Show / hide the left pane |
 
-### ツリーペイン
+### Tree pane
 
-| キー | 動作 |
+| Key | Action |
 |---|---|
-| `j` / `k` | 上下に移動 |
-| `Enter` | フォルダは開閉、ファイルは開く |
-| `l` / `→` | フォルダは展開、ファイルは開く |
-| `h` / `←` | フォルダは折りたたみ、閉じていれば親へ |
-| `g` / `G` | 先頭 / 末尾へ |
-| `Ctrl+o` / `Tab` | 戻る / 進む |
+| `j` / `k` | Move down / up |
+| `Enter` | Expand or collapse a folder, open a file |
+| `l` / `→` | Expand a folder, open a file |
+| `h` / `←` | Collapse a folder; if already collapsed, go to the parent |
+| `g` / `G` | Top / bottom |
+| `Ctrl+o` / `Tab` | Back / forward |
 
-### 操作リスト（`Enter` で表示）
+### Action list (opened with `Enter`)
 
-| キー | 動作 |
+| Key | Action |
 |---|---|
-| `j` / `k` | 選択を移動 |
-| `Enter` | 実行 |
-| `Esc` / `q` | 閉じる |
+| `j` / `k` | Move the selection |
+| `Enter` | Run |
+| `Esc` / `q` | Close |
 
-### マウス
+### Mouse
 
-| 操作 | 動作 |
+| Operation | Action |
 |---|---|
-| 文書の行をクリック | その行を選択 |
-| リンクをクリック | 選択肢なしで遷移 |
-| ツリーの行をクリック | ファイルは開き、フォルダは開閉 |
-| 操作リストの項目をクリック | 実行（リスト外のクリックで閉じる） |
-| ホイール | カーソルが乗っているペインをスクロール |
+| Click a line in the document | Select the line |
+| Click a link | Follow it without a menu |
+| Click a tree entry | Open a file, expand or collapse a folder |
+| Click an action list item | Run it (clicking outside closes the list) |
+| Wheel | Scroll the pane under the pointer |
 
-## 表示モードと設定
+## View modes and configuration
 
-- 画面内に収める（既定）: 段落、表、コードを画面幅で折り返します。Mermaid の図は折り返さず、はみ出す分は切れます。
-- 横スクロール（`w`）: 表、コード、図を本来の幅で表示します。`h` / `l` か横ホイールで移動し、`0` / `$` で左端 / 右端へ移ります。段落は画面幅で折り返します。
+- Fit to screen (default): paragraphs, tables and code wrap to the screen width. Mermaid diagrams are not wrapped, so anything past the edge is cut off.
+- Horizontal scroll (`w`): tables, code and diagrams keep their natural width. Move with `h` / `l` or a horizontal wheel, and jump to the left / right edge with `0` / `$`. Paragraphs still wrap to the screen width.
 
-設定ファイルは `~/.config/tdr/config.toml`（`XDG_CONFIG_HOME` があれば `$XDG_CONFIG_HOME/tdr/config.toml`）です。
+The config file is `~/.config/tdr/config.toml` (`$XDG_CONFIG_HOME/tdr/config.toml` if `XDG_CONFIG_HOME` is set).
 
 ```toml
-wrap = true   # false で横スクロール表示から開始
-tree = false  # true でファイルを開くときもツリーを表示
+wrap = true   # false starts in horizontal scroll mode
+tree = false  # true also shows the tree when opening a file
 ```
 
-## 対応記法
+## Supported syntax
 
 ### Markdown
 
-見出し、段落、強調、取り消し線、インラインコード、リンク、画像（`▣ alt` として表示）、箇条書き / 番号付き / タスクリスト、引用、表、水平線、フェンスコード。
+Headings, paragraphs, emphasis, strikethrough, inline code, links, images (shown as `▣ alt`), bullet / numbered / task lists, block quotes, tables, horizontal rules and fenced code.
 
 ### AsciiDoc
 
-見出し（`=`）、段落、`*太字*` `_斜体_` `` `code` `` `#ハイライト#`、上付き `^x^` / 下付き `~x~`、`link:` / `xref:` / `mailto:` / `<<id,text>>` / 裸の URL、`kbd:` / `btn:` / `menu:`、脚注、`image:` / `image::`、`[#id]` / `[[id]]` アンカー。
+Headings (`=`), paragraphs, `*bold*` `_italic_` `` `code` `` `#highlight#`, superscript `^x^` / subscript `~x~`, `link:` / `xref:` / `mailto:` / `<<id,text>>` / bare URLs, `kbd:` / `btn:` / `menu:`, footnotes, `image:` / `image::`, `[#id]` / `[[id]]` anchors.
 
-- ブロック: `----` のソースブロック（`[source,lang]`）、`....`、引用（`____` / `[quote]` / `>`）、`[verse]`、`====` / `****` / `--`、注記（`NOTE:` / `[NOTE]`）、インデントした整形済み段落
-- リスト: 箇条書き、番号付き、定義リスト（`用語::`）、`+` による継続、コールアウト
-- 表: セル指定子（横・縦結合、配置、`s` `e` `m` `h` `a` `l`、`3*`）、`cols`、`header` / `footer`、入れ子、CSV / TSV / DSV
-- 文書: 属性の定義と `{name}` 置換、`ifdef` / `ifndef`、`include::`（相対パス、`leveloffset`）、`:toc:`、`:sectnums:`
+- Blocks: `----` source blocks (`[source,lang]`), `....`, quotes (`____` / `[quote]` / `>`), `[verse]`, `====` / `****` / `--`, admonitions (`NOTE:` / `[NOTE]`), indented literal paragraphs
+- Lists: bullet, numbered, description lists (`term::`), `+` continuation, callouts
+- Tables: cell specifiers (column and row spans, alignment, `s` `e` `m` `h` `a` `l`, `3*`), `cols`, `header` / `footer`, nesting, CSV / TSV / DSV
+- Document: attribute definitions and `{name}` substitution, `ifdef` / `ifndef`, `include::` (relative paths, `leveloffset`), `:toc:`, `:sectnums:`
 
 ### Mermaid
 
-` ```mermaid ` のフェンス（AsciiDoc は `[mermaid]` + `----`）。
+A ` ```mermaid ` fence (`[mermaid]` + `----` in AsciiDoc).
 
-- `graph` / `flowchart`: 常に上から下へ描画（`LR` 指定も縦）。隣り合う階層の辺は線で描画し、階層をまたぐ辺と循環する辺は図の下に一覧で表示
-- `sequenceDiagram`: participant、同期 / 非同期 / 破線メッセージ、自己メッセージ
-- それ以外の図種はソースをそのままコードブロックとして表示
+- `graph` / `flowchart`: always drawn top to bottom (`LR` too). Edges between adjacent levels are drawn as lines; edges that skip levels or form cycles are listed below the diagram
+- `sequenceDiagram`: participants, sync / async / dashed messages, self messages
+- Other diagram types are shown as their source in a code block
 
-## 制約
+## Limitations
 
-- 表は画面幅に合わせてセルを折り返します。列が多く 1 列が 2 桁を下回る場合は右側が切れます
-- ヤンクしたテキストには、箇条書きの `• ` や引用の `▎ `、コードブロックの余白など、表示用の接頭辞が含まれます
-- マウスのドラッグによる範囲選択は未対応
-- AsciiDoc は自前パーサです。`ifeval` は常に真として扱い、`include::` の `lines` / `tags` は未対応です
-- クリップボードは `pbcopy` / `wl-copy` / `xclip` のいずれかが必要です
+- Table cells wrap to fit the screen. With so many columns that one would fall below two cells wide, the right side is cut off
+- Yanked text includes display prefixes such as the `• ` of bullets, the `▎ ` of quotes and code block padding. Lines wrapped for display are yanked as separate lines
+- Selecting a range by mouse drag is not supported
+- AsciiDoc is handled by a custom parser. `ifeval` is always treated as true, and the `lines` / `tags` options of `include::` are not supported
+- The clipboard requires one of `pbcopy`, `wl-copy` or `xclip`
 
-## 開発
+## Development
 
 ```sh
 cargo build
 cargo test
 ```
 
-## ライセンス
+## License
 
-[MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のいずれかを選んで利用できます。
+Licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
