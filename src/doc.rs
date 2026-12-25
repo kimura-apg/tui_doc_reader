@@ -1,4 +1,9 @@
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    widgets::Clear,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::table::{Table, UNBOUNDED, table_lines};
@@ -86,6 +91,12 @@ pub fn normalize_anchor(s: &str) -> String {
     let mapped: String =
         s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     mapped.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+/// Clears a popup plus one column each side, so a wide char underneath cannot overlap its border.
+pub fn clear_popup(f: &mut Frame, popup: Rect) {
+    let around = Rect::new(popup.x.saturating_sub(1), popup.y, popup.width + 2, popup.height);
+    f.render_widget(Clear, around.intersection(f.area()));
 }
 
 pub fn spaces(n: usize) -> String {
@@ -191,7 +202,7 @@ fn wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
     }
 }
 
-/// `wrap` false keeps tables and code at their natural width for horizontal scrolling.
+/// `wrap` false keeps every line at its natural width for horizontal scrolling.
 pub fn layout(doc: &Doc, width: usize, wrap: bool) -> Vec<DLine> {
     if wrap { layout_blocks(&doc.blocks, width) } else { layout_with(&doc.blocks, width, UNBOUNDED, false) }
 }
@@ -221,7 +232,7 @@ fn hard_wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
     out.push(DLine { segs, bg: b.bg, block: bi });
 }
 
-fn layout_with(blocks: &[Block], width: usize, table_width: usize, wrap_code: bool) -> Vec<DLine> {
+fn layout_with(blocks: &[Block], width: usize, text_width: usize, wrap_code: bool) -> Vec<DLine> {
     let mut out = vec![];
     for (bi, b) in blocks.iter().enumerate() {
         match &b.kind {
@@ -236,8 +247,8 @@ fn layout_with(blocks: &[Block], width: usize, table_width: usize, wrap_code: bo
                 segs.extend(b.segs.iter().cloned());
                 out.push(DLine { segs, bg: b.bg, block: bi });
             }
-            Kind::Wrap => wrap(b, width, bi, &mut out),
-            Kind::Table(t) => table_lines(t, &b.prefix, table_width, bi, &mut out),
+            Kind::Wrap => wrap(b, text_width, bi, &mut out),
+            Kind::Table(t) => table_lines(t, &b.prefix, text_width, bi, &mut out),
         }
     }
     out

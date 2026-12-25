@@ -4,18 +4,22 @@ mod adoc_table;
 mod code;
 mod config;
 mod doc;
+mod editor;
 mod explorer;
 mod md;
 mod mermaid;
+mod palette;
 mod table;
 
 use doc::{DLine, Doc, Kind, layout, normalize_anchor};
+use editor::{Editor, Outcome};
+use palette::{Palette, Step};
 use explorer::{Tree, is_doc};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::{
         event::{
-            self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+            self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
             KeyModifiers, MouseButton, MouseEventKind,
         },
         execute,
@@ -23,7 +27,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -74,6 +78,8 @@ struct App {
     hscroll: usize,
     hmax: usize,
     help: bool,
+    editor: Option<Editor>,
+    palette: Option<Palette>,
 }
 
 fn load(path: &Path) -> Result<Doc, String> {
@@ -148,6 +154,8 @@ impl App {
             hscroll: 0,
             hmax: 0,
             help: false,
+            editor: None,
+            palette: None,
         })
     }
 
@@ -190,17 +198,116 @@ impl App {
         self.status = if self.wrap { "画面内に収めて表示".into() } else { "横スクロール表示".into() };
     }
 
-    /// Wrapped paragraphs and rules already fit the screen, so they stay put while the rest scrolls.
+    fn edit(&mut self) {
+        if self.path.is_dir() {
+            return;
+        }
+        match Editor::open(&self.path) {
+            Ok(mut e) => {
+                e.select_line(self.cursor, self.width.max(10));
+                self.visual = None;
+                self.editor = Some(e);
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn close_editor(&mut self) {
+        let Some(mut editor) = self.editor.take() else { return };
+        let line = editor.view_line();
+        match load(&self.path) {
+            Ok(doc) => self.install(self.path.clone(), doc, line, line.saturating_sub(self.height / 3)),
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn base(&self) -> &Path {
+        if self.path.is_dir() { &self.path } else { self.path.parent().unwrap_or(Path::new(".")) }
+    }
+
+    fn headings(&self) -> Vec<String> {
+        self.doc.blocks.iter().filter_map(|b| b.anchor.clone()).collect()
+    }
+
+    fn notify(&mut self, message: impl Into<String>) {
+        match &mut self.editor {
+            Some(e) => e.status = message.into(),
+            None => self.status = message.into(),
+        }
+    }
+
+    fn command(&mut self, line: &str) {
+        let (name, arg) = line.trim().split_once(' ').map_or((line.trim(), ""), |(n, a)| (n, a.trim()));
+        let dirty = self.editor.as_ref().is_some_and(Editor::dirty);
+        let refuse = "未保存の変更があります (:wq で保存 / :q! で破棄)";
+        match name {
+            "" => {}
+            "w" => match &mut self.editor {
+                Some(e) => {
+                    e.save();
+                }
+                None => self.status = "編集していないため、保存する変更はありません".into(),
+            },
+            "q" | "q!" | "qa" | "qa!" if dirty && !name.ends_with('!') => self.notify(refuse),
+            "q" | "q!" if self.editor.is_some() => {
+                self.close_editor();
+            }
+            "q" | "q!" | "qa" | "qa!" => self.quit = true,
+            "wq" | "x" => match &mut self.editor {
+                Some(e) => {
+                    if e.save() {
+                        self.close_editor();
+                    }
+                }
+                None => self.quit = true,
+            },
+            "e" if dirty => self.notify(refuse),
+            "e" => {
+                let target = self.base().join(arg);
+                if !is_doc(&target) || !target.is_file() {
+                    return self.notify(format!("開けるファイルではありません: {arg}"));
+                }
+                self.editor = None;
+                self.tree_focus = false;
+                self.navigate(target.canonicalize().unwrap_or(target), None);
+            }
+            "edit" if self.editor.is_none() => self.edit(),
+            "edit" => {}
+            "toc" if self.editor.is_none() => self.jump_anchor(arg),
+            "wrap" | "nowrap" => {
+                if self.wrap != (name == "wrap") {
+                    self.toggle_wrap();
+                }
+            }
+            "tree" if self.editor.is_none() && self.tree.is_some() => {
+                self.tree_visible = !self.tree_visible;
+                self.tree_focus = self.tree_visible;
+            }
+            "help" => self.help = true,
+            "toc" | "tree" if self.editor.is_some() => self.notify(format!(":{name} は閲覧中のみ使えます")),
+            _ => match name.parse::<usize>() {
+                Ok(n) if self.editor.is_none() => {
+                    self.cursor = n.saturating_sub(1);
+                    self.clamp();
+                    self.snap_link();
+                }
+                Ok(_) => self.notify("行への移動は閲覧中のみ使えます"),
+                Err(_) => self.notify(format!("使えないコマンドです: {name}")),
+            },
+        }
+    }
+
+    /// Rules already fit the screen, so they stay put while the rest scrolls.
     fn shift(&self, l: &DLine) -> usize {
         match self.doc.blocks.get(l.block).map(|b| &b.kind) {
-            Some(Kind::Wrap | Kind::Rule(_)) => 0,
+            Some(Kind::Rule(_)) => 0,
             _ => self.hscroll,
         }
     }
 
     /// Scrolls sideways so the character at `col` on the cursor line is visible.
     fn reveal_col(&mut self) {
-        let Some(line) = self.lines.get(self.cursor).filter(|l| !self.wrap && !matches!(self.doc.blocks[l.block].kind, Kind::Wrap | Kind::Rule(_))) else { return };
+        let Some(line) = self.lines.get(self.cursor).filter(|_| !self.wrap) else { return };
         let x: usize = line
             .segs
             .iter()
@@ -487,8 +594,34 @@ impl App {
             }
             return;
         }
+        if let Some(mut palette) = self.palette.take() {
+            let headings = self.headings();
+            match palette.key(k, self.base(), &headings) {
+                Step::Stay => self.palette = Some(palette),
+                Step::Cancel => {}
+                Step::Run(line) => self.command(&line),
+            }
+            return;
+        }
+        if matches!(k.code, KeyCode::Char(':' | ';')) && self.editor.as_ref().is_none_or(Editor::commandable) {
+            self.palette = Some(Palette::default());
+            return;
+        }
+        if let Some(e) = &mut self.editor {
+            match e.key(k) {
+                Outcome::Stay => {}
+                Outcome::Help => self.help = true,
+                Outcome::Close => self.close_editor(),
+                Outcome::Quit => self.quit = true,
+            }
+            return;
+        }
         self.status.clear();
         match k.code {
+            KeyCode::Char('i') if !ctrl && !self.tree_focus => {
+                self.edit();
+                return;
+            }
             KeyCode::Char('?') => {
                 self.help = true;
                 return;
@@ -615,6 +748,16 @@ impl App {
             }
             return;
         }
+        if self.palette.is_some() {
+            if matches!(kind, MouseEventKind::Down(_)) {
+                self.palette = None;
+            }
+            return;
+        }
+        if let Some(e) = &mut self.editor {
+            e.mouse(kind, col, row);
+            return;
+        }
         if let Some(m) = &self.menu {
             if let MouseEventKind::Down(MouseButton::Left) = kind {
                 let a = self.menu_area;
@@ -683,6 +826,12 @@ impl App {
     fn draw(&mut self, f: &mut Frame) {
         let [body, bar] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
+        if let Some(e) = &mut self.editor {
+            e.draw(f, body);
+            f.render_widget(Paragraph::new(e.status_line()).style(status_style()), bar);
+            self.draw_overlays(f);
+            return;
+        }
         let (tarea, docr) = if self.tree.is_some() && self.tree_visible {
             let tw = (body.width / 3).clamp(12, 32).min(body.width);
             let [a, b] =
@@ -793,7 +942,7 @@ impl App {
 
         let status = if self.status.is_empty() {
             format!(
-                " {}  {}/{}  [Enter]操作 [Space]遷移 [n/N]リンク [v/V]選択 [y]ヤンク [H/L]ペイン [w]折返し [?]ヘルプ [q]終了",
+                " {}  {}/{}  [Enter]操作 [Space]遷移 [n/N]リンク [v/V]選択 [y]ヤンク [H/L]ペイン [w]折返し [i]編集 [?]ヘルプ [q]終了",
                 self.path.display(),
                 self.cursor + 1,
                 self.lines.len()
@@ -801,11 +950,7 @@ impl App {
         } else {
             format!(" {}", self.status)
         };
-        f.render_widget(
-            Paragraph::new(status)
-                .style(Style::default().bg(Color::Rgb(40, 40, 50)).fg(Color::Gray)),
-            bar,
-        );
+        f.render_widget(Paragraph::new(status).style(status_style()), bar);
 
         if let Some(m) = &mut self.menu {
             let w = (m.items.iter().map(|(l, _)| l.width()).max().unwrap_or(10) as u16 + 6)
@@ -831,10 +976,17 @@ impl App {
                 )
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
                 .highlight_symbol("▶ ");
-            f.render_widget(Clear, area);
+            doc::clear_popup(f, area);
             f.render_stateful_widget(list, area, &mut m.state);
         }
 
+        self.draw_overlays(f);
+    }
+
+    fn draw_overlays(&self, f: &mut Frame) {
+        if let Some(p) = &self.palette {
+            p.draw(f, self.base(), &self.headings());
+        }
         if self.help {
             let area = f.area();
             let w = (HELP.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4).min(area.width);
@@ -842,7 +994,7 @@ impl App {
             let popup = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
             let text: Vec<Line> = HELP.iter().map(|l| Line::raw(format!(" {l}"))).collect();
             let block = Block::default().borders(Borders::ALL).title(" ヘルプ (? / Esc / q で閉じる) ");
-            f.render_widget(Clear, popup);
+            crate::doc::clear_popup(f, popup);
             f.render_widget(Paragraph::new(text).block(block), popup);
         }
     }
@@ -853,7 +1005,9 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
     while !app.quit {
         // wide chars make ratatui's diff drift from the terminal when the pane layout changes
         let overlay = (app.menu.is_some(), app.help);
-        let sig = (app.tree_visible, app.path.clone(), overlay, term.size()?, app.cursor, app.scroll, app.hscroll, app.wrap);
+        let editing = app.editor.as_ref().map(|e| (e.sel, e.scroll, e.cursor.is_some()));
+        let command = app.palette.as_ref().map(|p| (p.input.clone(), p.selected));
+        let sig = (command, app.tree_visible, app.path.clone(), overlay, term.size()?, app.cursor, app.scroll, app.hscroll, app.wrap, editing);
         if last.as_ref() != Some(&sig) {
             term.clear()?;
             last = Some(sig);
@@ -862,6 +1016,11 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
         match event::read()? {
             Event::Key(k) => app.key(k),
             Event::Mouse(m) => app.mouse(m.kind, m.column, m.row),
+            Event::Paste(s) => {
+                if let Some(e) = &mut app.editor {
+                    e.paste(&s);
+                }
+            }
             _ => {}
         }
     }
@@ -915,9 +1074,9 @@ fn main() -> std::io::Result<()> {
     app.apply(config);
     app.status = warning.unwrap_or_default();
     let mut term = ratatui::init();
-    execute!(std::io::stdout(), EnableMouseCapture)?;
+    execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let res = run(&mut term, app);
-    execute!(std::io::stdout(), DisableMouseCapture)?;
+    execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::restore();
     res
 }
@@ -961,12 +1120,30 @@ const HELP: &[&str] = &[
     "v / V, y         選択 (文字 / 行), ヤンク",
     "e                ツリー表示の切り替え",
     "H / L            ツリー / 文書へ移動",
+    "i                編集モード",
+    ": / ;            コマンド (Tab で補完)",
     "q                終了",
+    "",
+    "── 編集モード ──",
+    "Esc              入力終了 → もう一度で閲覧へ",
+    "Enter            新しいブロック / リストや表の行を継続",
+    "Alt+Enter        ブロック内で改行",
+    "/                挿入メニュー (空の行)",
+    "Tab / Shift+Tab  次 / 前のセル、リストの字下げ",
+    "Ctrl+t / Space   チェックの切り替え (入力中 / 選択中)",
+    "Alt+↑↓ / J K     ブロックを移動",
+    "o / O, d, D      追加, 削除, 複製 (選択中)",
+    "Ctrl+s           保存",
+    "Ctrl+z / Ctrl+y  元に戻す / やり直し",
     "",
     "設定: ~/.config/tdr/config.toml",
     "  wrap = true    起動時に画面内に収める",
     "  tree = false   ファイルを開くときにツリーを表示",
 ];
+
+fn status_style() -> Style {
+    Style::default().bg(Color::Rgb(40, 40, 50)).fg(Color::Gray)
+}
 
 fn nchars(l: &DLine) -> usize {
     l.segs.iter().map(|s| s.text.chars().count()).sum()

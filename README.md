@@ -71,6 +71,8 @@ If a clone exists at `~/Development/tui_doc_reader` (override with the `TDR_DIR`
 | `y` | Yank the selection to the clipboard (only while selecting) |
 | `Esc` | Cancel the selection |
 | `w` | Toggle between fit-to-screen and horizontal scroll |
+| `i` | Enter edit mode |
+| `:` / `;` | Open the command window |
 | `?` | Show help |
 | `q` / `Ctrl+c` | Quit |
 
@@ -113,10 +115,47 @@ Most terminals send the same input for `Ctrl+i` and `Tab`, so going forward work
 | Click an action list item | Run it (clicking outside closes the list) |
 | Wheel | Scroll the pane under the pointer |
 
+## Edit mode
+
+Press `i` to edit the block under the cursor. The document stays rendered; only the block you are typing in shows its Markdown or AsciiDoc source.
+
+| Key | Action |
+|---|---|
+| `Esc` | Stop typing and select blocks; press again to return to viewing |
+| `Enter` | New block. Continues lists, quotes and Markdown table rows (on an empty item or row, leaves them) |
+| `Alt+Enter` | Line break inside the block |
+| `/` on an empty block | Insert menu: headings, lists, checklist, quote, code, table, rule, Mermaid (`//` types a slash) |
+| `Tab` / `Shift+Tab` | Next / previous table cell, or indent / outdent a list item |
+| `Ctrl+t` (typing), `Space` (selecting), click on a box | Toggle a checkbox |
+| `Alt+↑` / `Alt+↓`, `J` / `K` | Move the block |
+| `o` / `O`, `d`, `D` (selecting) | Add below / above, delete, duplicate |
+| `Ctrl+s` | Save |
+| `Ctrl+z` (or `u`) / `Ctrl+y` | Undo / redo |
+
+Nothing is written until you save, and leaving with unsaved changes asks first. If the file changed on disk since it was opened, saving needs a second `Ctrl+s`. Blocks you do not edit are written back unchanged.
+
+## Commands
+
+`:` or `;` opens a command window, while viewing or while selecting blocks in edit mode. `Tab` / `↑` / `↓` pick a completion, `Enter` runs it, `Esc` closes.
+
+| Command | Action |
+|---|---|
+| `:w` | Save |
+| `:q` / `:q!` | Close edit mode or quit (`!` discards unsaved changes) |
+| `:wq` / `:x` | Save and close |
+| `:qa` / `:qa!` | Quit |
+| `:e <file>` | Open a Markdown or AsciiDoc file (paths complete) |
+| `:edit` | Enter edit mode |
+| `:toc <heading>` | Jump to a heading (names complete) |
+| `:wrap` / `:nowrap` | Fit to screen / horizontal scroll |
+| `:tree` | Show / hide the file tree |
+| `:<number>` | Jump to a line |
+| `:help` | Show help |
+
 ## View modes and configuration
 
 - Fit to screen (default): paragraphs, tables and code wrap to the screen width. Mermaid diagrams are not wrapped, so anything past the edge is cut off.
-- Horizontal scroll (`w`): tables, code and diagrams keep their natural width. Move with `h` / `l` or a horizontal wheel, and jump to the left / right edge with `0` / `$`. Paragraphs still wrap to the screen width.
+- Horizontal scroll (`w`): nothing wraps; paragraphs, tables, code and diagrams keep their natural width. Move with `h` / `l` or a horizontal wheel, and jump to the left / right edge with `0` / `$`.
 
 The config file is `~/.config/tdr/config.toml` (`$XDG_CONFIG_HOME/tdr/config.toml` if `XDG_CONFIG_HOME` is set).
 

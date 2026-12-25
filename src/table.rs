@@ -39,7 +39,7 @@ pub struct Table {
     pub cells: Vec<Cell>,
 }
 
-/// table width that disables shrinking, for horizontal scrolling
+/// layout width that disables wrapping and shrinking, for horizontal scrolling
 pub const UNBOUNDED: usize = 1 << 20;
 
 type Line = (Vec<Seg>, Option<Color>);
@@ -331,14 +331,14 @@ mod tests {
     }
 
     #[test]
-    fn scroll_mode_keeps_natural_width_and_fit_wraps_code() {
-        let src = format!("|===\n|{} |b\n|===\n\n----\n{}\n----\n", "x".repeat(60), "y".repeat(60));
+    fn scroll_mode_keeps_natural_width_and_fit_wraps() {
+        let src = format!("|===\n|{} |b\n|===\n\n----\n{}\n----\n\n{}\n", "x".repeat(60), "y".repeat(60), "z".repeat(60));
         let doc = crate::adoc::parse(&src, std::path::Path::new("."));
         let fit = layout(&doc, 30, true);
         assert!(fit.iter().all(|l| text(l).width() <= 30));
         assert_eq!(fit.iter().map(|l| text(l).matches('y').count()).sum::<usize>(), 60);
         let wide = layout(&doc, 30, false);
-        for c in ['x', 'y'] {
+        for c in ['x', 'y', 'z'] {
             assert!(wide.iter().any(|l| text(l).matches(c).count() == 60), "{c}");
         }
     }
