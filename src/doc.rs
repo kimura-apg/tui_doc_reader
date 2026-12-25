@@ -226,15 +226,20 @@ fn table_lines(rows: &[Vec<Vec<Seg>>], header: bool, prefix: &str, width: usize,
             })
             .collect();
         let h = cells.iter().map(Vec::len).max().unwrap_or(1);
+        let fill = |s: Style| if head { s.bg(Color::Indexed(238)) } else { s };
         for k in 0..h {
-            let mut segs = vec![Seg::new(prefix, dim()), Seg::new("│ ", dim())];
+            let mut segs = vec![Seg::new(prefix, dim()), Seg::new("│", dim()), Seg::new(" ", fill(dim()))];
             for i in 0..cols {
                 let cell = cells[i].get(k).cloned().unwrap_or_default();
                 let pad = widths[i].saturating_sub(text_width(&cell));
-                segs.extend(cell);
-                segs.push(Seg::new(format!("{} {}", spaces(pad), if i + 1 < cols { "│ " } else { "│" }), dim()));
+                segs.extend(cell.into_iter().map(|s| Seg { style: fill(s.style), ..s }));
+                segs.push(Seg::new(spaces(pad + 1), fill(dim())));
+                if i + 1 < cols {
+                    segs.push(Seg::new("│ ", fill(dim())));
+                }
             }
-            out.push(DLine { segs, bg: head.then_some(Color::Indexed(238)), block: bi });
+            segs.push(Seg::new("│", dim()));
+            out.push(DLine { segs, bg: None, block: bi });
         }
         if head && rows.len() > 1 {
             out.push(rule("╞", "╪", "╡", "═"));
@@ -269,4 +274,22 @@ pub fn render_table(rows: Vec<Vec<Vec<Seg>>>, header: bool, prefix: &str) -> Vec
         return vec![];
     }
     vec![Block { kind: Kind::Table { rows, header }, ..Block::blank(prefix) }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_background_stays_inside_table() {
+        let cell = |t: &str| vec![Seg::new(t, Style::default())];
+        let rows = vec![vec![cell("a"), cell("b")], vec![cell("c"), cell("d")]];
+        let lines = layout(&Doc { blocks: render_table(rows, true, "") }, 80);
+        let head = &lines[1];
+        assert!(head.bg.is_none());
+        let filled: String =
+            head.segs.iter().filter(|s| s.style.bg.is_some()).map(|s| s.text.as_str()).collect();
+        assert_eq!(filled, " a │ b ");
+        assert_eq!(head.segs.iter().map(|s| s.text.as_str()).collect::<String>(), "│ a │ b │");
+    }
 }
