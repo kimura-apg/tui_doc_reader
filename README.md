@@ -135,6 +135,8 @@ The viewer is NORMAL mode. Press `i` to switch to INSERT at the current line and
 | `Ctrl+s` | Save (also works in NORMAL) |
 | `Ctrl+z` / `Ctrl+y` | Undo / redo |
 
+Leaving an INSERT in which you changed something also spells out, across the whole document, what INSERT shows but the renderer would drop: joined paragraph lines get a hard break (`\\`, or ` +` in AsciiDoc) and empty blocks become `&nbsp;` (`{nbsp}`). `u` or `Ctrl+z` undoes it.
+
 Nothing is written until you save. NORMAL shows unsaved text, and quitting or opening another file is refused until you save or discard it. If the file changed on disk since it was opened, saving needs a second try. Blocks you do not edit are written back unchanged.
 
 ## Editing in NORMAL

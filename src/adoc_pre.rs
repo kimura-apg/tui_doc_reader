@@ -150,7 +150,8 @@ impl Preprocessor {
                 }
                 continue;
             }
-            let mut text = self.substitute(line);
+            // a line holding only a space would vanish, so a blank block keeps a zero-width one
+            let mut text = if line == "{nbsp}" { "\u{200b}".to_string() } else { self.substitute(line) };
             if level_offset > 0 {
                 let level = text.chars().take_while(|&c| c == '=').count();
                 if level > 0 && text[level..].starts_with(' ') {

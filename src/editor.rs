@@ -190,6 +190,70 @@ fn renumber(lines: &mut [String], row: usize) {
     }
 }
 
+/// Markup that renders an otherwise empty block.
+pub(crate) fn placeholder(adoc: bool) -> &'static str {
+    if adoc { "{nbsp}" } else { "&nbsp;" }
+}
+
+/// Bytes of the hard line break ending `line`, if it has one.
+pub(crate) fn break_len(line: &str, adoc: bool) -> usize {
+    if adoc {
+        return if line.ends_with(" +") { 2 } else { 0 };
+    }
+    (line.len() - line.trim_end_matches('\\').len()) % 2
+}
+
+/// Newline offsets the renderer would join into one line.
+fn soft_breaks(text: &str, adoc: bool) -> Vec<usize> {
+    if !adoc {
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let mut heading = false;
+        let mut out = vec![];
+        for (event, range) in pulldown_cmark::Parser::new_ext(text, crate::md::options()).into_offset_iter() {
+            match event {
+                Event::Start(Tag::Heading { .. }) => heading = true,
+                Event::End(TagEnd::Heading(_)) => heading = false,
+                Event::SoftBreak if !heading => {
+                    if let Some(at) = text[range.start..].find('\n') {
+                        out.push(range.start + at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+    // a paragraph line: nothing that opens a block, an attribute or a directive
+    let plain = |l: &str| {
+        let t = l.trim_start();
+        !t.is_empty() && !t.starts_with(['[', '=', ':', '|', '.', '/', '<', '+']) && !t.contains("::") && list_marker(l, true).is_none() && fence_end(l, true).is_none()
+    };
+    let mut verbatim: Option<String> = None;
+    let mut out = vec![];
+    let mut at = 0;
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        let end = at + line.len();
+        at = end + 1;
+        let t = line.trim();
+        if let Some(close) = &verbatim {
+            if t == close {
+                verbatim = None;
+            }
+            continue;
+        }
+        if let Some(fence) = fence_end(line, true).filter(|f| f.starts_with(['-', '.', '+', '/', '`', '|'])) {
+            verbatim = Some(fence);
+            continue;
+        }
+        let opens = plain(line) || list_marker(line, true).is_some();
+        if opens && break_len(line, true) == 0 && lines.peek().is_some_and(|next| plain(next)) {
+            out.push(end);
+        }
+    }
+    out
+}
+
 /// Writes via a sibling temp file so a failed write cannot truncate the document.
 fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -339,6 +403,7 @@ pub struct Editor {
     adoc: bool,
     pub source: Source,
     saved: Source,
+    entered: Source,
     disk: String,
     pub sel: usize,
     /// byte offset in the selected block
@@ -379,6 +444,7 @@ impl Editor {
             path: path.to_path_buf(),
             adoc,
             saved: source.clone(),
+            entered: source.clone(),
             source,
             disk,
             sel: 0,
@@ -447,6 +513,63 @@ impl Editor {
     pub fn view_line(&mut self) -> usize {
         let above: usize = (0..self.sel).map(|i| self.rendered(i).len() + 1).sum();
         above + self.view().caret(self.cursor).0
+    }
+
+    /// Remembers the buffer as INSERT starts.
+    pub fn begin(&mut self) {
+        self.entered = self.source.clone();
+    }
+
+    /// Spells out line breaks and blank blocks that INSERT shows but the renderer would drop.
+    /// Does nothing unless this INSERT changed something.
+    pub fn format(&mut self) {
+        if self.source == self.entered {
+            return;
+        }
+        let before = self.snapshot();
+        let adoc = self.adoc;
+        let filled = self.source.chunks.iter().rposition(|c| !c.text.is_empty()).unwrap_or(0);
+        for (i, chunk) in self.source.chunks.iter_mut().enumerate() {
+            if chunk.text.is_empty() {
+                if i < filled {
+                    chunk.text = placeholder(adoc).into();
+                }
+                continue;
+            }
+            // YAML front matter parses as markdown but must stay as written
+            if !adoc && i == 0 && chunk.text.starts_with("---\n") {
+                continue;
+            }
+            for at in soft_breaks(&chunk.text, adoc).into_iter().rev() {
+                let mark = if adoc { " +" } else { "\\" };
+                chunk.text.insert_str(at, mark);
+                if i == self.sel && at < self.cursor {
+                    self.cursor += mark.len();
+                }
+            }
+        }
+        if self.source != before.0 {
+            self.undo.push(before);
+            self.redo.clear();
+            self.typing = false;
+        }
+    }
+
+    /// Empties a placeholder block before it is typed into.
+    fn unfill(&mut self) {
+        if self.text() == placeholder(self.adoc) {
+            self.source.chunks[self.sel].text.clear();
+            self.cursor = 0;
+        }
+    }
+
+    /// Removes a hard break right after `at`, so splitting there leaves no stray marker.
+    fn drop_break(&mut self, at: usize) {
+        let line = self.text()[at..].split('\n').next().unwrap_or("");
+        let len = break_len(line, self.adoc);
+        if len > 0 && len == line.len() && at + len < self.text().len() {
+            self.source.chunks[self.sel].text.replace_range(at..at + len, "");
+        }
     }
 
     /// Replaces the whole buffer as one undoable change.
@@ -570,6 +693,7 @@ impl Editor {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        self.unfill();
         self.source.chunks[self.sel].text.insert_str(self.cursor, s);
         self.cursor += s.len();
     }
@@ -663,6 +787,7 @@ impl Editor {
             }
             self.cursor = at;
         }
+        self.drop_break(at);
         let (start, end) = self.line_at(at);
         let line = self.text()[start..end].to_string();
         let fence = line.trim();
@@ -725,6 +850,7 @@ impl Editor {
     }
 
     fn backspace(&mut self) {
+        self.unfill();
         let at = self.cursor;
         let view = self.view();
         if let Some((from, to)) = view.before(at) {
@@ -889,6 +1015,7 @@ impl Editor {
     }
 
     pub fn save(&mut self) -> bool {
+        self.format();
         let now = std::fs::read_to_string(&self.path).unwrap_or_default();
         if now != self.disk && !self.overwrite {
             self.overwrite = true;
@@ -923,6 +1050,7 @@ impl Editor {
     }
 
     fn run_command(&mut self, cmd: Cmd) {
+        self.unfill();
         let at = self.cursor;
         match cmd {
             Cmd::Line(md_prefix, adoc_prefix) => {
@@ -1280,6 +1408,7 @@ impl Editor {
             KeyCode::Right => self.horizontal(true),
             KeyCode::Enter if alt => {
                 self.checkpoint();
+                self.drop_break(at);
                 self.insert_str("\n");
             }
             KeyCode::Enter => self.enter(),
@@ -1823,6 +1952,48 @@ mod tests {
         let mut e = editing("d.md", "");
         type_text(&mut e, "--- y");
         assert_eq!(e.source.serialize(), "---\n\ny\n");
+    }
+
+    #[test]
+    fn leaving_insert_spells_out_breaks_and_blank_blocks() {
+        let mut e = editing("fmt.md", "one\ntwo\n\n```\na\nb\n```\n");
+        e.format();
+        assert!(!e.dirty(), "untouched documents stay as they are");
+        e.sel = 0;
+        e.cursor = 3;
+        type_text(&mut e, "!\n\n");
+        e.format();
+        assert_eq!(e.source.serialize(), "one!\n\n&nbsp;\n\ntwo\n\n```\na\nb\n```\n");
+        let mut e = editing("soft.md", "- a\n  b\n\n> c\n> d\n\nx\ny\n");
+        type_text(&mut e, "z");
+        e.format();
+        assert_eq!(e.source.serialize(), "- a\\\n  b\n\n> c\\\n> d\n\nx\\\nyz\n");
+        assert_eq!(project("x\\\ny", false, 40, false).rows[0].text(), "x");
+        e.format();
+        assert_eq!(e.source.serialize().matches('\\').count(), 3, "formatting twice adds nothing");
+        e.sel = 2;
+        e.cursor = 1;
+        press(&mut e, KeyCode::Enter);
+        assert!(e.source.serialize().ends_with("x\n\nyz\n"), "{}", e.source.serialize());
+        let mut e = editing("soft.adoc", "a\nb\n\n----\nc\nd\n----\n");
+        e.sel = 0;
+        e.cursor = 1;
+        type_text(&mut e, "!");
+        e.format();
+        assert_eq!(e.source.serialize(), "a! +\nb\n\n----\nc\nd\n----\n");
+    }
+
+    #[test]
+    fn blank_placeholders_render_as_blank_lines() {
+        for (doc, blank) in [
+            (crate::md::parse("a\n\n&nbsp;\n\nb\n"), "md"),
+            (crate::adoc::parse("a\n\n{nbsp}\n\nb\n", Path::new(".")), "adoc"),
+        ] {
+            let rows: Vec<String> = layout(&doc, 40, true).iter().map(|l| l.text().replace('\u{200b}', "").trim().to_string()).collect();
+            let a = rows.iter().position(|r| r == "a").unwrap();
+            let b = rows.iter().position(|r| r == "b").unwrap();
+            assert!(b - a == 4 && rows[a + 1..b].iter().all(String::is_empty), "{blank}: {rows:?}");
+        }
     }
 
     #[test]

@@ -279,6 +279,7 @@ impl App {
         if let Some(line) = source {
             editor.goto_source(line, end);
         }
+        editor.begin();
         self.visual = None;
         self.insert = true;
     }
@@ -287,6 +288,7 @@ impl App {
     fn leave_insert(&mut self) {
         let Some(editor) = self.editor.as_mut().filter(|_| self.insert) else { return };
         self.insert = false;
+        editor.format();
         self.status = std::mem::take(&mut editor.status);
         let (line, scroll, at) = (editor.view_line(), editor.scroll, editor.source_line());
         let text = editor.source.serialize();

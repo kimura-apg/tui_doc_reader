@@ -219,10 +219,13 @@ impl B {
     }
 }
 
+pub(crate) fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+}
+
 pub fn parse(src: &str) -> Doc {
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut b = B::default();
-    for ev in Parser::new_ext(src, opts) {
+    for ev in Parser::new_ext(src, options()) {
         b.event(ev);
     }
     b.flush();

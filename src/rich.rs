@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::doc::{code_style, dim, link_style};
-use crate::editor::list_marker;
+use crate::editor::{break_len, list_marker, placeholder};
 
 const HIDDEN: usize = usize::MAX;
 
@@ -554,7 +554,15 @@ impl Builder<'_> {
                 i += 1;
                 continue;
             }
-            self.text_line(from, line, &bar);
+            // the markup for a blank block or a line break is not shown
+            let shown = if line == placeholder(self.adoc) {
+                ""
+            } else if rest.is_empty() {
+                line
+            } else {
+                &line[..line.len() - break_len(line, self.adoc)]
+            };
+            self.text_line(from, shown, &bar);
             i += 1;
         }
     }
