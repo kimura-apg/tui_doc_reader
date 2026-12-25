@@ -226,7 +226,7 @@ Headings (`=`), paragraphs, `*bold*` `_italic_` `` `code` `` `#highlight#`, supe
 
 ### Mermaid
 
-A ` ```mermaid ` fence (`[mermaid]` + `----` in AsciiDoc).
+A ` ```mermaid ` fence (`[mermaid]` + `----` in AsciiDoc). Subgraphs are drawn as titled frames. In AsciiDoc, `image::x.svg[]` with `x.mmd` next to it draws the diagram in place of the image.
 
 - `graph` / `flowchart`: always drawn top to bottom (`LR` too). Edges between adjacent levels are drawn as lines; edges that skip levels or form cycles are listed below the diagram
 - `sequenceDiagram`: participants, sync / async / dashed messages, self messages

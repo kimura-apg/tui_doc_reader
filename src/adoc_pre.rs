@@ -133,6 +133,10 @@ impl Preprocessor {
                 self.out.push(line.to_string());
                 continue;
             }
+            if let Some(diagram) = self.diagram_for_image(t, base) {
+                self.out.extend(diagram);
+                continue;
+            }
             if let Some((name, value)) = t.strip_prefix(':').and_then(|r| r.split_once(':'))
                 && !name.is_empty()
                 && !name.contains(char::is_whitespace)
@@ -161,6 +165,19 @@ impl Preprocessor {
             let text = self.footnotes(text);
             self.out.push(text);
         }
+    }
+
+    /// A terminal cannot show the picture, so draw the Mermaid source kept beside it.
+    fn diagram_for_image(&self, line: &str, base: &Path) -> Option<Vec<String>> {
+        let (target, attrs) = line.strip_prefix("image::")?.strip_suffix(']')?.split_once('[')?;
+        let dir = self.attrs.get("imagesdir").map_or("", String::as_str);
+        let path = base.join(dir).join(self.substitute(target)).with_extension("mmd");
+        let src = std::fs::read_to_string(path).ok()?;
+        crate::mermaid::render(&src)?;
+        let alt = attrs.split(',').next().unwrap_or("").trim_matches('"');
+        let title = (!alt.is_empty()).then(|| format!(".{alt}"));
+        let block = ["[mermaid]", "----"].into_iter().map(String::from);
+        Some(title.into_iter().chain(block).chain(src.lines().map(String::from)).chain(["----".into()]).collect())
     }
 
     fn include(&mut self, target: &str, options: &str, base: &Path, depth: usize, level_offset: usize) {
