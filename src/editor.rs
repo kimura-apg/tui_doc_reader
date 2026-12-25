@@ -159,10 +159,15 @@ impl Source {
 fn renumber(lines: &mut [String], row: usize) {
     let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
     let is_item = |l: &str| list_marker(l, false).is_some();
-    let first = lines[..row].iter().rposition(|l| !is_item(l)).map_or(0, |i| i + 1);
+    // indented lines continue the item above them
+    let inside = |l: &str| is_item(l) || l.starts_with(' ');
+    let first = lines[..row].iter().rposition(|l| !inside(l)).map_or(0, |i| i + 1);
     // (indent, next number)
     let mut levels: Vec<(usize, u64)> = vec![];
-    for line in lines[first..].iter_mut().take_while(|l| is_item(l)) {
+    for line in lines[first..].iter_mut().take_while(|l| inside(l)) {
+        if !is_item(line) {
+            continue;
+        }
         let indent = line.len() - line.trim_start().len();
         while levels.last().is_some_and(|l| l.0 > indent) {
             levels.pop();
@@ -632,6 +637,7 @@ impl Editor {
             let prefix = next.replace("[x]", "[ ]");
             self.source.chunks[self.sel].text.insert_str(start, &format!("{prefix}\n"));
             self.cursor = start + prefix.len();
+            self.renumber_here();
         } else if start == 0 {
             self.new_block(self.sel, String::new(), 0);
         } else {
@@ -645,6 +651,11 @@ impl Editor {
         let (_, end) = self.line_at(self.cursor);
         self.checkpoint();
         self.source.chunks[self.sel].text.replace_range(self.cursor..end, "");
+    }
+
+    /// Forgets rendered blocks after a display setting changed.
+    pub fn invalidate(&mut self) {
+        self.cache.clear();
     }
 
     pub fn idle(&self) -> bool {
@@ -827,7 +838,8 @@ impl Editor {
                 return;
             }
             let next = format!("\n{}", m.next);
-            return self.insert_str(&next);
+            self.insert_str(&next);
+            return self.renumber_here();
         }
         let tail = self.text()[at..].trim_start_matches('\n').to_string();
         let head = self.text()[..at].trim_end_matches('\n').to_string();
@@ -948,7 +960,11 @@ impl Editor {
         let (start, end) = self.line_at(at);
         let line = &self.text()[start..end];
         if list_marker(line, self.adoc).is_some_and(|m| !m.next.trim_start().starts_with('>')) {
-            return self.nest(at, !back);
+            let first = !self.text()[..start].split('\n').any(|l| list_marker(l, self.adoc).is_some());
+            if back || !first {
+                return self.nest(at, !back);
+            }
+            return self.nest_across_blocks();
         }
         if !back {
             self.checkpoint();
@@ -1334,6 +1350,55 @@ impl Editor {
         true
     }
 
+    /// A blank line puts items in separate blocks, so nesting joins them to the list above first.
+    fn nest_across_blocks(&mut self) {
+        let blank = |c: &Chunk| c.text.is_empty() || c.text == placeholder(self.adoc);
+        let Some(above) = self.source.chunks[..self.sel].iter().rposition(|c| !blank(c)) else { return };
+        let text = self.source.chunks[above].text.clone();
+        if !text.split('\n').next().is_some_and(|l| list_marker(l, self.adoc).is_some()) {
+            return;
+        }
+        let before = self.snapshot();
+        let joined = format!("{text}\n{}", self.text());
+        let at = text.len() + 1 + self.cursor;
+        let gap = self.source.chunks[self.sel].gap.clone();
+        self.source.chunks.drain(above + 1..=self.sel);
+        self.source.chunks[above] = Chunk { text: joined.clone(), gap };
+        (self.sel, self.cursor) = (above, at);
+        let depth = self.undo.len();
+        self.nest(at, true);
+        if self.undo.len() == depth {
+            // nothing to nest under: leave the blocks as they were
+            (self.source, self.sel, self.cursor) = before;
+        } else {
+            // one Tab is one undo step
+            self.undo.pop();
+            self.undo.push(before);
+        }
+    }
+
+    /// `renumber_here` for a file line, as part of the change just made.
+    pub fn renumber_line(&mut self, line: usize) {
+        if self.goto_source(line, true) {
+            self.renumber_here();
+        }
+    }
+
+    /// Numbers the ordered list around the cursor again after items were added or removed.
+    pub fn renumber_here(&mut self) {
+        let (start, end) = self.line_at(self.cursor);
+        if self.adoc || self.in_fence(start) || list_marker(&self.text()[start..end], false).is_none() {
+            return;
+        }
+        let row = self.text()[..start].matches('\n').count();
+        let mut lines: Vec<String> = self.text().split('\n').map(str::to_string).collect();
+        let from_end = end - self.cursor;
+        renumber(&mut lines, row);
+        let line_end: usize = lines[..=row].iter().map(|l| l.len() + 1).sum::<usize>() - 1;
+        self.source.chunks[self.sel].text = lines.join("\n");
+        self.cursor = line_end.saturating_sub(from_end);
+    }
+
     /// Moves a list item and everything nested under it one level, then renumbers.
     fn nest(&mut self, at: usize, deeper: bool) {
         let (start, _) = self.line_at(at);
@@ -1412,8 +1477,14 @@ impl Editor {
                 self.insert_str("\n");
             }
             KeyCode::Enter => self.enter(),
-            KeyCode::Backspace => return self.backspace(),
-            KeyCode::Delete => self.delete(),
+            KeyCode::Backspace => {
+                self.backspace();
+                return self.renumber_here();
+            }
+            KeyCode::Delete => {
+                self.delete();
+                self.renumber_here();
+            }
             KeyCode::Tab => self.tab(false),
             KeyCode::BackTab => self.tab(true),
             KeyCode::Char('/') if !ctrl && self.starts_word(at) => self.prompt = Prompt::Slash { query: String::new(), selected: 0 },
@@ -1994,6 +2065,27 @@ mod tests {
             let b = rows.iter().position(|r| r == "b").unwrap();
             assert!(b - a == 4 && rows[a + 1..b].iter().all(String::is_empty), "{blank}: {rows:?}");
         }
+    }
+
+    #[test]
+    fn tab_reaches_over_blank_lines_and_numbers_follow() {
+        let mut e = editing("gap.md", "- a\n\n- b\n");
+        press(&mut e, KeyCode::Tab);
+        assert_eq!(e.source.serialize(), "- a\n  - b\n");
+        e.time_travel(true);
+        assert_eq!(e.source.serialize(), "- a\n\n- b\n");
+        let mut e = editing("alone.md", "text\n\n- b\n");
+        press(&mut e, KeyCode::Tab);
+        assert_eq!(e.source.serialize(), "text\n\n- b\n");
+        let mut e = editing("num.md", "1. a\n2. b\n");
+        e.cursor = 4;
+        type_text(&mut e, "\nx");
+        assert_eq!(e.text(), "1. a\n2. x\n3. b");
+        press(&mut e, KeyCode::Home);
+        press(&mut e, KeyCode::Backspace);
+        assert_eq!(e.text(), "1. a\nx\n3. b", "a line that stopped being an item ends the list");
+        let adoc: Vec<String> = project(". a\n. b\n.. c\n. d", true, 40, false).rows.iter().map(|r| r.text()).collect();
+        assert_eq!(adoc, ["1. a", "2. b", "  1. c", "3. d"]);
     }
 
     #[test]

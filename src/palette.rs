@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::explorer::is_doc;
 
-const COMMANDS: [(&str, &str); 15] = [
+const COMMANDS: [(&str, &str); 16] = [
     ("w", "保存"),
     ("q", "終了"),
     ("q!", "変更を破棄して終了"),
@@ -29,6 +29,7 @@ const COMMANDS: [(&str, &str); 15] = [
     ("wrap", "画面内に収める"),
     ("nowrap", "横スクロール"),
     ("tree", "ツリー表示の切り替え"),
+    ("config", "設定"),
     ("help", "ヘルプ"),
 ];
 

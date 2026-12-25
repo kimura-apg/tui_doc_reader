@@ -12,6 +12,7 @@ mod md;
 mod mermaid;
 mod palette;
 mod rich;
+mod settings;
 mod table;
 mod tabs;
 
@@ -20,6 +21,7 @@ use editor::{Editor, Outcome};
 use palette::{Palette, Step};
 use explorer::{Tree, is_doc};
 use tabs::Tab;
+use settings::{Key, Settings, Step as SettingStep};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::{
@@ -100,6 +102,7 @@ struct App {
     tab_hits: Vec<tabs::Hit>,
     /// asking what to do with the unsaved tab being closed
     closing: bool,
+    settings: Option<Settings>,
 }
 
 fn load(path: &Path) -> Result<Doc, String> {
@@ -191,6 +194,7 @@ impl App {
             tabs,
             tab_hits: vec![],
             closing: false,
+            settings: None,
         })
     }
 
@@ -224,6 +228,37 @@ impl App {
         self.wrap = config.wrap;
         self.insert_numbers = config.insert_numbers;
         self.tree_visible |= config.tree && self.tree.is_some();
+    }
+
+    /// Puts a just saved setting into effect.
+    fn setting_step(&mut self, step: SettingStep) {
+        let Some(config) = self.settings.as_ref().map(|s| s.config.clone()) else { return };
+        match step {
+            SettingStep::Stay => {}
+            SettingStep::Close => self.settings = None,
+            SettingStep::Changed(Key::Wrap) => {
+                if self.wrap != config.wrap {
+                    self.toggle_wrap();
+                }
+            }
+            SettingStep::Changed(Key::Tree) => {
+                self.tree_visible = config.tree && self.tree.is_some() || self.path.is_dir();
+                self.tree_focus &= self.tree_visible;
+            }
+            SettingStep::Changed(Key::Images) => {
+                heading::set_enabled(config.images);
+                self.width = 0;
+                let parked = self.tabs.iter_mut().filter_map(|t| t.editor.as_mut());
+                parked.chain(self.editor.as_mut()).for_each(Editor::invalidate);
+            }
+            SettingStep::Changed(Key::InsertNumbers) => {
+                self.insert_numbers = config.insert_numbers;
+                if let Some(e) = &mut self.editor {
+                    e.numbers = config.insert_numbers;
+                }
+            }
+            SettingStep::Changed(Key::HeadingFont) => {}
+        }
     }
 
     fn toggle_wrap(&mut self) {
@@ -351,9 +386,17 @@ impl App {
         self.register = lines[from..to].iter().map(|l| l.trim_end_matches(['\r', '\n']).to_string()).collect();
         let copied = copy(&self.register.join("\n"));
         if delete {
+            // a list that loses its first item keeps counting from that number
+            let number = |l: &str| l.split_once(". ").filter(|p| p.0.trim_start().parse::<u64>().is_ok()).map(|p| p.0.to_string());
+            let first = (from == 0 || number(lines[from - 1]).is_none()).then(|| number(lines[from])).flatten();
             lines.drain(from..to);
+            let renamed = first.zip(lines.get(from).and_then(|l| number(l).map(|n| l[n.len()..].to_string()))).map(|(n, rest)| n + &rest);
+            if let Some(renamed) = &renamed {
+                lines[from] = renamed;
+            }
             if let Some(e) = &mut self.editor {
                 e.set_text(&lines.concat());
+                e.renumber_line(from);
             }
             self.refresh(from);
             self.status = format!("{}行削除しました (u で元に戻す)", to - from);
@@ -383,6 +426,7 @@ impl App {
         lines.splice(at..at, block);
         if let Some(e) = &mut self.editor {
             e.set_text(&lines.concat());
+            e.renumber_line(at);
         }
         self.refresh(at);
     }
@@ -703,6 +747,7 @@ impl App {
                 self.tree_focus = self.tree_visible;
             }
             "help" => self.help = true,
+            "config" => self.settings = Some(Settings::open()),
             _ => match name.parse::<usize>() {
                 Ok(n) => {
                     self.leave_insert();
@@ -793,7 +838,7 @@ impl App {
             return None;
         }
         let spans = link_spans(&self.lines[i]);
-        (spans.len() >= 2).then(|| {
+        (!spans.is_empty()).then(|| {
             let s = &spans[cur_link(&spans, self.col)];
             (s.0, s.1)
         })
@@ -1012,6 +1057,10 @@ impl App {
                 _ => {}
             }
             return;
+        }
+        if let Some(s) = &mut self.settings {
+            let step = s.key(k);
+            return self.setting_step(step);
         }
         if self.closing {
             return self.closing_key(k.code);
@@ -1281,6 +1330,10 @@ impl App {
     }
 
     fn mouse(&mut self, kind: MouseEventKind, col: u16, row: u16) {
+        if let Some(s) = &mut self.settings {
+            let step = s.mouse(kind, col, row);
+            return self.setting_step(step);
+        }
         if self.help {
             if matches!(kind, MouseEventKind::Down(_)) {
                 self.help = false;
@@ -1577,7 +1630,10 @@ impl App {
         self.draw_overlays(f);
     }
 
-    fn draw_overlays(&self, f: &mut Frame) {
+    fn draw_overlays(&mut self, f: &mut Frame) {
+        if let Some(s) = &mut self.settings {
+            s.draw(f);
+        }
         if let Some(changes) = &self.confirm {
             let area = f.area();
             let room = usize::from(area.height.saturating_sub(6));
@@ -1618,7 +1674,8 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
         let tree = app.tree.as_ref().map(|t| (t.sel, t.scroll, t.entries.len(), t.naming.as_ref().map(|n| n.text.clone())));
         let editing = app.editor.as_ref().filter(|_| app.insert).map(|e| (e.sel, e.scroll));
         let command = app.palette.as_ref().map(|p| (p.input.clone(), p.selected));
-        let sig = (tree, command, app.tree_visible, app.path.clone(), overlay, term.size()?, app.cursor, app.scroll, app.hscroll, app.wrap, editing);
+        let settings = app.settings.as_ref().map(|s| (s.selected, s.input.clone(), s.config.clone()));
+        let sig = (settings, tree, command, app.tree_visible, app.path.clone(), overlay, term.size()?, app.cursor, app.scroll, app.hscroll, app.wrap, editing);
         if last.as_ref() != Some(&sig) {
             term.clear()?;
             last = Some(sig);
@@ -1633,7 +1690,9 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
             Event::Key(k) => app.key(k),
             Event::Mouse(m) => app.mouse(m.kind, m.column, m.row),
             Event::Paste(s) => {
-                if let Some(e) = app.editor.as_mut().filter(|_| app.insert) {
+                if let Some(settings) = &mut app.settings {
+                    settings.paste(&s);
+                } else if let Some(e) = app.editor.as_mut().filter(|_| app.insert) {
                     e.paste(&s);
                 }
             }
@@ -1672,11 +1731,14 @@ fn self_update() -> i32 {
 
 fn main() -> std::io::Result<()> {
     let Some(arg) = std::env::args().nth(1) else {
-        eprintln!("usage: tdr <file.md|file.adoc|dir> | tdr update");
+        eprintln!("usage: tdr <file.md|file.adoc|dir> | tdr config | tdr update");
         std::process::exit(2);
     };
     if arg == "update" {
         std::process::exit(self_update());
+    }
+    if arg == "config" {
+        return settings::run();
     }
     let path = std::fs::canonicalize(&arg).unwrap_or_else(|_| PathBuf::from(&arg));
     let mut app = match App::new(path) {
@@ -1692,7 +1754,9 @@ fn main() -> std::io::Result<()> {
     app.apply(config);
     app.status = warning.unwrap_or_default();
     let mut term = ratatui::init();
-    if images && let Some(message) = heading::init(font.as_deref()) {
+    // prepared even when off, so the settings screen can turn it on
+    heading::set_enabled(images);
+    if let Some(message) = heading::init(font.as_deref()).filter(|_| images) {
         app.status = message;
     }
     execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
@@ -1748,6 +1812,7 @@ const HELP: &[&str] = &[
     "H / L            前 / 次のタブ",
     "Option+h / l     ツリー / 文書へ移動",
     "Ctrl+w, ×        タブを閉じる",
+    ":config          設定画面 (シェルからは tdr config)",
     "i                INSERT (その行を編集、右ペインのみ)",
     ": / ;            コマンド (:w :q :wq :e! など、Tab で補完)",
     "Ctrl+s           保存",

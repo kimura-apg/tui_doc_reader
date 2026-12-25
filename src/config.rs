@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub wrap: bool,
     pub tree: bool,
@@ -38,13 +38,59 @@ fn parse(src: &str) -> (Config, Vec<usize>) {
     (config, invalid)
 }
 
-/// Returns the config and a message describing anything that was ignored.
-pub fn load() -> (Config, Option<String>) {
+pub fn path() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    let Some(path) = dir.map(|d| d.join("tdr/config.toml")) else { return Default::default() };
+    dir.map(|d| d.join("tdr/config.toml"))
+}
+
+/// Sets or removes one key, leaving comments and other lines as they were.
+fn update(src: &str, key: &str, value: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut found = false;
+    for line in src.lines() {
+        let (body, comment) = line.find('#').map_or((line, ""), |i| line.split_at(i));
+        if body.split_once('=').map_or(body, |p| p.0).trim() != key {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        found = true;
+        if let Some(value) = value {
+            let gap = if comment.is_empty() { "" } else { " " };
+            out.push_str(&format!("{key} = {value}{gap}{comment}\n"));
+        }
+    }
+    if let Some(value) = value.filter(|_| !found) {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+    out
+}
+
+pub fn save(path: &Path, key: &str, value: Option<&str>) -> std::io::Result<()> {
+    // writing through a symlink keeps a config linked from dotfiles linked
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let src = match std::fs::read_to_string(&path) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let result = std::fs::write(&temp, update(&src, key, value)).and_then(|_| std::fs::rename(&temp, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Returns the config and a message describing anything that was ignored.
+pub fn load() -> (Config, Option<String>) {
+    let Some(path) = path() else { return Default::default() };
     match std::fs::read_to_string(&path) {
         Ok(src) => {
             let (config, invalid) = parse(&src);
@@ -66,5 +112,13 @@ mod tests {
         assert_eq!(config, Config { wrap: false, tree: true, ..Config::default() });
         assert_eq!(invalid, [4, 5]);
         assert_eq!(parse("").0, Config::default());
+    }
+
+    #[test]
+    fn saving_keeps_comments_and_other_keys() {
+        let src = "# mine\nwrap = true # keep\nfoo = 1\nheading_font = \"/a.ttf\"\n";
+        let out = update(&update(src, "wrap", Some("false")), "heading_font", None);
+        assert_eq!(out, "# mine\nwrap = false # keep\nfoo = 1\n");
+        assert_eq!(update(&out, "tree", Some("true")), format!("{out}tree = true\n"));
     }
 }

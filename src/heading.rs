@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use ab_glyph::{Font, FontVec, Glyph, PxScale, ScaleFont, point};
@@ -38,6 +39,15 @@ struct State {
 }
 
 static RENDERER: OnceLock<Renderer> = OnceLock::new();
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+fn renderer() -> Option<&'static Renderer> {
+    RENDERER.get().filter(|_| ENABLED.load(Ordering::Relaxed))
+}
 
 fn supported() -> bool {
     let var = |n: &str| std::env::var(n).unwrap_or_default();
@@ -179,7 +189,7 @@ fn transmit(id: u32, pixels: &[u8], size: (u32, u32), cols: u16, rows: u8) -> St
 }
 
 pub fn image(text: &str, level: u8, max_cols: usize) -> Option<Image> {
-    let r = RENDERER.get()?;
+    let r = renderer()?;
     if !(1..=3).contains(&level) || text.trim().is_empty() || max_cols == 0 {
         return None;
     }
@@ -201,7 +211,7 @@ pub fn image(text: &str, level: u8, max_cols: usize) -> Option<Image> {
 
 /// Image of the heading being typed, and the cell column of the cursor after `before`.
 pub fn editing(text: &str, before: &str, level: u8, max_cols: usize) -> Option<(Image, u16)> {
-    let r = RENDERER.get()?;
+    let r = renderer()?;
     if !(1..=3).contains(&level) || max_cols == 0 {
         return None;
     }

@@ -300,6 +300,8 @@ struct Builder<'a> {
     adoc: bool,
     width: usize,
     view: View,
+    /// ordered AsciiDoc items seen so far, per depth
+    counters: Vec<usize>,
 }
 
 impl Builder<'_> {
@@ -367,7 +369,14 @@ impl Builder<'_> {
             } else if marker == ">" {
                 "▎ ".to_string()
             } else if marker.starts_with(|c: char| c.is_ascii_digit()) || marker.starts_with('.') {
-                let n = if self.adoc { "1.".to_string() } else { marker.to_string() };
+                let n = if self.adoc {
+                    let level = marker.chars().take_while(|&c| c == '.').count().max(1);
+                    self.counters.resize(level, 0);
+                    self.counters[level - 1] += 1;
+                    format!("{}.", self.counters[level - 1])
+                } else {
+                    marker.to_string()
+                };
                 format!("{n} ")
             } else {
                 "• ".to_string()
@@ -570,7 +579,7 @@ impl Builder<'_> {
 
 pub fn project(text: &str, adoc: bool, width: usize, raw: bool) -> View {
     let view = View { rows: vec![], marks: vec![], kinds: vec![], mermaid: false };
-    let mut builder = Builder { text, adoc, width: width.max(10), view };
+    let mut builder = Builder { text, adoc, width: width.max(10), view, counters: vec![] };
     if raw {
         let mut at = 0;
         for line in text.split('\n') {

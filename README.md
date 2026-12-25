@@ -56,7 +56,7 @@ If a clone exists at `~/Development/tui_doc_reader` (override with the `TDR_DIR`
 | Key | Action |
 |---|---|
 | `j` / `k` / `↓` / `↑` | Move down / up one line |
-| `h` / `l` / `←` / `→` | If the line has two or more links, select the previous / next link. Otherwise move one column (scrolls sideways in horizontal scroll mode) |
+| `h` / `l` / `←` / `→` | A link on the current line is highlighted. If there are two or more, select the previous / next one. Otherwise move one column (scrolls sideways in horizontal scroll mode) |
 | `0` / `$` | Start / end of line (left / right edge in horizontal scroll mode) |
 | `n` / `N` | Next / previous line with a link |
 | `Space` | Follow the link at the column cursor (or the first link on the line) without a menu. Pages down on lines without links |
@@ -187,12 +187,15 @@ With the tree focused (`Option+h`), names are edited like text. Changes are only
 | `:wrap` / `:nowrap` | Fit to screen / horizontal scroll |
 | `:tree` | Show / hide the file tree |
 | `:<number>` | Jump to a line |
+| `:config` | Show and edit settings |
 | `:help` | Show help |
 
 ## View modes and configuration
 
 - Fit to screen (default): paragraphs, tables and code wrap to the screen width. Mermaid diagrams are not wrapped, so anything past the edge is cut off.
 - Horizontal scroll (`w`): nothing wraps; paragraphs, tables, code and diagrams keep their natural width. Move with `h` / `l` or a horizontal wheel, and jump to the left / right edge with `0` / `$`.
+
+`:config`, or `tdr config` from the shell, opens a settings screen (`j` / `k`, `Space` or click to change, `r` for the default). Each change is written to the config file at once, keeping comments, and applies immediately except `heading_font`, which applies from the next start.
 
 The config file is `~/.config/tdr/config.toml` (`$XDG_CONFIG_HOME/tdr/config.toml` if `XDG_CONFIG_HOME` is set).
 
