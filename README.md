@@ -82,8 +82,9 @@ Most terminals send the same input for `Ctrl+i` and `Tab`, so going forward work
 
 | Key | Action |
 |---|---|
-| `H` (`Shift+h`) | Focus the tree pane on the left |
-| `L` (`Shift+l`) | Focus the document pane on the right |
+| `Option+h` / `Option+l` (`Alt+h` / `Alt+l`) | Focus the tree / the document |
+| `H` / `L` | Previous / next tab |
+| `Ctrl+w`, click on `×` | Close the tab |
 | `e` | Show / hide the left pane |
 
 ### Tree pane
@@ -137,7 +138,11 @@ The viewer is NORMAL mode. Press `i` to switch to INSERT at the current line and
 
 Leaving an INSERT in which you changed something also spells out, across the whole document, what INSERT shows but the renderer would drop: joined paragraph lines get a hard break (`\\`, or ` +` in AsciiDoc) and empty blocks become `&nbsp;` (`{nbsp}`). `u` or `Ctrl+z` undoes it.
 
-Nothing is written until you save. NORMAL shows unsaved text, and quitting or opening another file is refused until you save or discard it. If the file changed on disk since it was opened, saving needs a second try. Blocks you do not edit are written back unchanged.
+Nothing is written until you save. NORMAL shows unsaved text, and each tab keeps its own unsaved text. Closing an unsaved tab asks whether to save, and quitting is refused while any tab is unsaved. If the file changed on disk since it was opened, saving needs a second try. Blocks you do not edit are written back unchanged.
+
+## Tabs
+
+Every file you open (from the tree, a link or `:e`) gets a tab at the top, or switches to the one it already has. A `●` marks unsaved text. `Ctrl+w` also closes the tab while in INSERT.
 
 ## Editing in NORMAL
 
@@ -155,7 +160,7 @@ These nvim keys change the unsaved buffer; `:w` writes it. A "line" is a line of
 
 ## Editing the file tree
 
-With the tree focused (`H`), names are edited like text. Changes are only marked until you press `Space` and confirm with `y`. Nothing is overwritten, and deleted files go to `~/.local/share/tdr/trash`. Links in other documents are not updated.
+With the tree focused (`Option+h`), names are edited like text. Changes are only marked until you press `Space` and confirm with `y`. Nothing is overwritten, and deleted files go to `~/.local/share/tdr/trash`. Links in other documents are not updated.
 
 | Key | Action |
 |---|---|

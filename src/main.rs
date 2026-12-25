@@ -13,11 +13,13 @@ mod mermaid;
 mod palette;
 mod rich;
 mod table;
+mod tabs;
 
 use doc::{DLine, Doc, Kind, layout, normalize_anchor};
 use editor::{Editor, Outcome};
 use palette::{Palette, Step};
 use explorer::{Tree, is_doc};
+use tabs::Tab;
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::{
@@ -94,6 +96,10 @@ struct App {
     insert: bool,
     insert_numbers: bool,
     palette: Option<Palette>,
+    tabs: Vec<Tab>,
+    tab_hits: Vec<tabs::Hit>,
+    /// asking what to do with the unsaved tab being closed
+    closing: bool,
 }
 
 fn load(path: &Path) -> Result<Doc, String> {
@@ -143,6 +149,7 @@ impl App {
             t.reveal(&path);
             t
         });
+        let tabs = if is_dir { vec![] } else { vec![Tab::new(path.clone())] };
         Ok(App {
             history: vec![Entry {
                 path: path.clone(),
@@ -181,6 +188,9 @@ impl App {
             insert: false,
             insert_numbers: true,
             palette: None,
+            tabs,
+            tab_hits: vec![],
+            closing: false,
         })
     }
 
@@ -477,8 +487,144 @@ impl App {
         self.tree.as_ref().is_some_and(|t| t.naming.is_some())
     }
 
+    fn tab_index(&self) -> Option<usize> {
+        self.tabs.iter().position(|t| t.path == self.path)
+    }
+
+    fn tab_dirty(&self, i: usize) -> bool {
+        let tab = &self.tabs[i];
+        if tab.path == self.path { self.dirty() } else { tab.editor.as_ref().is_some_and(Editor::dirty) }
+    }
+
+    /// Switches to the tab of `path`, adding one next to the current tab for a new file.
+    fn show(&mut self, path: PathBuf, position: Option<(usize, usize)>) -> bool {
+        self.leave_insert();
+        let found = self.tabs.iter().position(|t| t.path == path);
+        let parked = found.and_then(|i| self.tabs[i].editor.as_ref()).filter(|e| e.dirty());
+        let same = path == self.path;
+        let doc = match (same && self.dirty(), parked) {
+            (true, _) => None,
+            (false, Some(e)) => Some(parse(&path, &e.source.serialize())),
+            (false, None) => match load(&path) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    self.status = e;
+                    return false;
+                }
+            },
+        };
+        let current = self.tab_index();
+        if !same {
+            if let Some(i) = current {
+                let tab = &mut self.tabs[i];
+                (tab.cursor, tab.scroll, tab.editor) = (self.cursor, self.scroll, self.editor.take());
+            }
+        }
+        let index = found.unwrap_or_else(|| {
+            let at = current.map_or(self.tabs.len(), |i| i + 1);
+            self.tabs.insert(at, Tab::new(path.clone()));
+            at
+        });
+        let tab = &mut self.tabs[index];
+        if !same {
+            self.editor = tab.editor.take();
+        }
+        let (cursor, scroll) = position.unwrap_or(if same { (self.cursor, self.scroll) } else { (tab.cursor, tab.scroll) });
+        match doc {
+            Some(doc) => self.install(path, doc, cursor, scroll),
+            None => {
+                (self.cursor, self.scroll) = (cursor, scroll);
+                self.clamp();
+            }
+        }
+        true
+    }
+
+    fn step_tab(&mut self, delta: isize) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let n = self.tabs.len() as isize;
+        let next = self.tab_index().map_or(0, |i| (i as isize + delta).rem_euclid(n) as usize);
+        self.show(self.tabs[next].path.clone(), None);
+    }
+
+    /// Closes tab `i`; an unsaved one is shown first and asked about.
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tab_dirty(i) {
+            if self.show(self.tabs[i].path.clone(), None) {
+                self.closing = true;
+            }
+            return;
+        }
+        let active = self.tab_index() == Some(i);
+        if active {
+            self.leave_insert();
+        }
+        self.tabs.remove(i);
+        if active {
+            self.editor = None;
+            self.show_neighbour(i);
+        }
+    }
+
+    /// Shows the tab now at `i` after the shown one went away, or the empty folder view.
+    fn show_neighbour(&mut self, i: usize) {
+        let next = self.tabs.get(i).or_else(|| self.tabs.last()).map(|t| t.path.clone());
+        let Some(root) = self.tree.as_ref().map(|t| t.root.clone()) else {
+            self.quit = true;
+            return;
+        };
+        match next {
+            Some(path) => {
+                // the old path is gone, so nothing must be parked under it
+                self.path = root;
+                self.show(path, None);
+            }
+            None => {
+                self.install(root, Doc { blocks: vec![] }, 0, 0);
+                self.tree_visible = true;
+                self.tree_focus = true;
+            }
+        }
+    }
+
+    fn closing_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('s') => {
+                if !self.save() {
+                    self.closing = false;
+                    return;
+                }
+            }
+            KeyCode::Char('d') => self.editor = None,
+            KeyCode::Esc => return self.closing = false,
+            _ => return,
+        }
+        self.closing = false;
+        if let Some(i) = self.tab_index() {
+            self.close_tab(i);
+        }
+    }
+
+    fn focus_pane(&mut self, tree: bool) {
+        if let Some(t) = &mut self.tree
+            && let Some(problem) = t.finish_naming()
+        {
+            self.status = problem.into();
+        }
+        self.leave_insert();
+        self.tree_focus = tree && self.tree.is_some() && self.tree_visible;
+    }
+
     fn quit_unless_dirty(&mut self) {
-        if self.dirty() {
+        if let Some(i) = (0..self.tabs.len()).find(|&i| self.tab_dirty(i)) {
+            if !self.dirty() {
+                self.show(self.tabs[i].path.clone(), None);
+            }
             self.notify(UNSAVED);
         } else if self.tree_dirty() {
             self.notify("左ペインに未適用の変更があります (Space で適用 / :q! で破棄して終了)");
@@ -525,16 +671,18 @@ impl App {
             "q" | "qa" => self.quit_unless_dirty(),
             "q!" | "qa!" => self.quit = true,
             "wq" | "x" if self.tree_dirty() => self.quit_unless_dirty(),
-            "wq" | "x" => self.quit = self.save(),
+            "wq" | "x" => {
+                if self.save() {
+                    self.quit_unless_dirty();
+                }
+            }
             "e!" if arg.is_empty() => self.reload(),
-            "e" | "e!" if self.dirty() && name == "e" => self.notify(UNSAVED),
             "e" | "e!" => {
                 let target = self.base().join(arg);
                 if !is_doc(&target) || !target.is_file() {
                     return self.notify(format!("開けるファイルではありません: {arg}"));
                 }
                 self.leave_insert();
-                self.editor = None;
                 self.tree_focus = false;
                 self.navigate(target.canonicalize().unwrap_or(target), None);
             }
@@ -747,26 +895,16 @@ impl App {
     }
 
     fn navigate(&mut self, path: PathBuf, frag: Option<String>) {
-        if self.dirty() {
-            return self.status = UNSAVED.into();
+        self.leave_insert();
+        let previous = (self.cursor, self.scroll);
+        if !self.show(path.clone(), None) {
+            return;
         }
-        let doc = match load(&path) {
-            Ok(d) => d,
-            Err(e) => {
-                self.status = e;
-                return;
-            }
-        };
-        self.history[self.hist_idx].cursor = self.cursor;
-        self.history[self.hist_idx].scroll = self.scroll;
+        let entry = &mut self.history[self.hist_idx];
+        (entry.cursor, entry.scroll) = previous;
         self.history.truncate(self.hist_idx + 1);
-        self.history.push(Entry {
-            path: path.clone(),
-            cursor: 0,
-            scroll: 0,
-        });
+        self.history.push(Entry { path, cursor: self.cursor, scroll: self.scroll });
         self.hist_idx += 1;
-        self.install(path, doc, 0, 0);
         if let Some(f) = frag {
             self.jump_anchor(&f);
         }
@@ -826,21 +964,17 @@ impl App {
     }
 
     fn travel(&mut self, delta: isize) {
-        if self.dirty() {
-            return self.status = UNSAVED.into();
-        }
         let target = self.hist_idx as isize + delta;
         if target < 0 || target as usize >= self.history.len() {
             return;
         }
         self.history[self.hist_idx].cursor = self.cursor;
         self.history[self.hist_idx].scroll = self.scroll;
-        self.hist_idx = target as usize;
-        let e = &self.history[self.hist_idx];
-        let (p, c, s) = (e.path.clone(), e.cursor, e.scroll);
-        match load(&p) {
-            Ok(d) => self.install(p, d, c, s),
-            Err(e) => self.status = e,
+        let e = &self.history[target as usize];
+        let (path, position) = (e.path.clone(), (e.cursor, e.scroll));
+        // a folder has no tab
+        if !path.is_dir() && self.show(path, Some(position)) {
+            self.hist_idx = target as usize;
         }
     }
 
@@ -879,6 +1013,23 @@ impl App {
             }
             return;
         }
+        if self.closing {
+            return self.closing_key(k.code);
+        }
+        // macOS terminals send ˙ and ¬ for Option+h/l unless Option is set to act as Alt
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let pane = match k.code {
+            KeyCode::Char('h') if alt => Some(true),
+            KeyCode::Char('l') if alt => Some(false),
+            KeyCode::Char('˙') => Some(true),
+            KeyCode::Char('¬') => Some(false),
+            _ => None,
+        };
+        if let Some(tree) = pane
+            && self.palette.is_none()
+        {
+            return self.focus_pane(tree);
+        }
         if self.tree_focus && self.naming() {
             self.naming_key(k);
             return;
@@ -889,6 +1040,12 @@ impl App {
                 Step::Stay => self.palette = Some(palette),
                 Step::Cancel => {}
                 Step::Run(line) => self.command(&line),
+            }
+            return;
+        }
+        if ctrl && k.code == KeyCode::Char('w') {
+            if let Some(i) = self.tab_index() {
+                self.close_tab(i);
             }
             return;
         }
@@ -923,14 +1080,8 @@ impl App {
                 self.tree_focus = self.tree_visible;
                 return;
             }
-            KeyCode::Char('H') => {
-                self.tree_focus = self.tree.is_some() && self.tree_visible;
-                return;
-            }
-            KeyCode::Char('L') => {
-                self.tree_focus = false;
-                return;
-            }
+            KeyCode::Char('H') => return self.step_tab(-1),
+            KeyCode::Char('L') => return self.step_tab(1),
             _ => {}
         }
         if self.tree_focus {
@@ -1017,7 +1168,7 @@ impl App {
         let changes = t.summary();
         if changes.is_empty() {
             self.status = "適用する変更はありません".into();
-        } else if self.editor.as_ref().is_some_and(|e| e.dirty() && t.pending.touches(&e.path)) {
+        } else if (0..self.tabs.len()).any(|i| self.tab_dirty(i) && t.pending.touches(&self.tabs[i].path)) {
             self.status = "編集中の文書が変更対象です。先に :w で保存してください".into();
         } else {
             self.confirm = Some(changes);
@@ -1035,19 +1186,30 @@ impl App {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let trash = PathBuf::from(home).join(".local/share/tdr/trash").join(stamp.to_string());
         let pending = t.pending.clone();
-        let root = t.root.clone();
         let result = t.apply(&trash);
-        let moved = pending.renamed(&self.path);
-        if pending.touches(&self.path) {
-            self.editor = None;
-        }
         for entry in &mut self.history {
             entry.path = pending.renamed(&entry.path);
         }
-        let path = if moved.exists() { moved } else { root };
-        match load(&path) {
-            Ok(doc) => self.install(path, doc, self.cursor, self.scroll),
-            Err(e) => self.status = e,
+        let open = self.tab_index();
+        for tab in &mut self.tabs {
+            if pending.touches(&tab.path) {
+                tab.path = pending.renamed(&tab.path);
+                tab.editor = None;
+            }
+        }
+        if pending.touches(&self.path) {
+            self.editor = None;
+            self.path = pending.renamed(&self.path);
+        }
+        self.tabs.retain(|t| t.path.exists());
+        if self.path.exists() {
+            match load(&self.path) {
+                Ok(doc) if !self.dirty() => self.install(self.path.clone(), doc, self.cursor, self.scroll),
+                Ok(_) => {}
+                Err(e) => self.status = e,
+            }
+        } else {
+            self.show_neighbour(open.unwrap_or(0));
         }
         self.status = result.err().unwrap_or_else(|| "変更を適用しました".into());
     }
@@ -1131,7 +1293,20 @@ impl App {
             }
             return;
         }
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.closing {
+            return;
+        }
+        let top = u16::from(!self.tabs.is_empty());
+        if row < top {
+            if matches!(kind, MouseEventKind::Down(MouseButton::Left))
+                && let Some((i, close)) = tabs::hit(&self.tab_hits, col)
+            {
+                if close {
+                    self.close_tab(i);
+                } else {
+                    self.show(self.tabs[i].path.clone(), None);
+                }
+            }
             return;
         }
         if self.insert && col < self.tree_w && matches!(kind, MouseEventKind::Down(_)) {
@@ -1167,7 +1342,7 @@ impl App {
             }
             match kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let i = t.scroll + row as usize;
+                    let i = t.scroll + usize::from(row - top);
                     if i < t.entries.len() {
                         t.sel = i;
                         self.tree_activate(false);
@@ -1186,8 +1361,9 @@ impl App {
         }
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let i = self.scroll + row as usize;
-                if (row as usize) < self.height && i < self.lines.len() {
+                let row = usize::from(row - top);
+                let i = self.scroll + row;
+                if row < self.height && i < self.lines.len() {
                     self.cursor = i;
                     let x = (col - self.tree_w) as usize;
                     let (ci, link) = hit(&self.lines[i], x.saturating_sub(self.gutter + 1) + self.shift(&self.lines[i]));
@@ -1270,8 +1446,11 @@ impl App {
     }
 
     fn draw(&mut self, f: &mut Frame) {
-        let [body, bar] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
+        let top = u16::from(!self.tabs.is_empty());
+        let [line, body, bar] =
+            Layout::vertical([Constraint::Length(top), Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
+        let dirty: Vec<bool> = (0..self.tabs.len()).map(|i| self.tab_dirty(i)).collect();
+        self.tab_hits = tabs::draw(f, line, &self.tabs, self.tab_index(), &dirty);
         let (tarea, docr) = if self.tree.is_some() && self.tree_visible {
             let tw = (body.width / 3).clamp(12, 32).min(body.width);
             let [a, b] =
@@ -1344,7 +1523,7 @@ impl App {
         let mark = if self.dirty() { "●未保存  " } else { "" };
         let status = if self.status.is_empty() {
             format!(
-                " {mark}{}  {}/{}  [Enter]操作 [Space]遷移 [n/N]リンク [v/V]選択 [y]ヤンク [H/L]ペイン [w]折返し [i]編集 [?]ヘルプ [q]終了",
+                " {mark}{}  {}/{}  [Enter]操作 [Space]遷移 [n/N]リンク [v/V]選択 [y]ヤンク [H/L]タブ [⌥h/l]ペイン [w]折返し [i]編集 [?]ヘルプ [q]終了",
                 self.path.display(),
                 self.cursor + 1,
                 self.lines.len()
@@ -1353,7 +1532,7 @@ impl App {
             format!(" {mark}{}", self.status)
         };
         let status = if self.tree_focus && self.status.is_empty() {
-            format!(" {mark}[i/a]名前 [o]追加 [dd]削除 [u]取消 [Space]適用 [l]開く [L]文書へ")
+            format!(" {mark}[i/a]名前 [o]追加 [dd]削除 [u]取消 [Space]適用 [l]開く [⌥l]文書へ")
         } else {
             status
         };
@@ -1364,6 +1543,7 @@ impl App {
         } else {
             ("NORMAL", Color::Blue)
         };
+        let status = if self.closing { " 未保存のタブです  s: 保存して閉じる  d: 破棄して閉じる  Esc: 戻る".into() } else { status };
         mode_bar(f, bar, mode, status);
 
         if let Some(m) = &mut self.menu {
@@ -1434,7 +1614,7 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
     let mut last = None;
     while !app.quit {
         // wide chars make ratatui's diff drift from the terminal when the pane layout changes
-        let overlay = (app.menu.is_some(), app.help, app.confirm.is_some());
+        let overlay = (app.menu.is_some(), app.help, app.confirm.is_some(), app.closing, app.tabs.len());
         let tree = app.tree.as_ref().map(|t| (t.sel, t.scroll, t.entries.len(), t.naming.as_ref().map(|n| n.text.clone())));
         let editing = app.editor.as_ref().filter(|_| app.insert).map(|e| (e.sel, e.scroll));
         let command = app.palette.as_ref().map(|p| (p.input.clone(), p.selected));
@@ -1565,7 +1745,9 @@ const HELP: &[&str] = &[
     "u / Ctrl+r       元に戻す / やり直し",
     "3dd, 5j          回数指定",
     "e                ツリー表示の切り替え",
-    "H / L            ツリー / 文書へ移動",
+    "H / L            前 / 次のタブ",
+    "Option+h / l     ツリー / 文書へ移動",
+    "Ctrl+w, ×        タブを閉じる",
     "i                INSERT (その行を編集、右ペインのみ)",
     ": / ;            コマンド (:w :q :wq :e! など、Tab で補完)",
     "Ctrl+s           保存",
