@@ -873,18 +873,25 @@ fn step(cmd: &mut Command) -> bool {
     cmd.status().is_ok_and(|s| s.success())
 }
 
-// the repo is private, so update builds from a local clone instead of cargo install --git
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+
 fn self_update() -> i32 {
-    let dir = std::env::var_os("TDR_DIR")
-        .map(PathBuf::from)
+    let explicit = std::env::var_os("TDR_DIR").map(PathBuf::from);
+    let required = explicit.is_some();
+    let dir = explicit
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Development/tui_doc_reader")))
         .unwrap_or_default();
-    if !dir.join(".git").is_dir() {
-        eprintln!("clone not found: {} (set TDR_DIR to your tui_doc_reader clone)", dir.display());
-        return 1;
-    }
-    let ok = step(Command::new("git").arg("-C").arg(&dir).args(["pull", "--ff-only"]))
-        && step(Command::new("cargo").args(["install", "--path"]).arg(&dir).args(["--locked", "--force"]));
+    let mut install = Command::new("cargo");
+    install.arg("install");
+    let ok = if dir.join(".git").is_dir() {
+        step(Command::new("git").arg("-C").arg(&dir).args(["pull", "--ff-only"]))
+            && step(install.arg("--path").arg(&dir).args(["--locked", "--force"]))
+    } else if required {
+        eprintln!("clone not found: {} (check TDR_DIR)", dir.display());
+        false
+    } else {
+        step(install.args(["--git", REPOSITORY, "--locked", "--force"]))
+    };
     i32::from(!ok)
 }
 

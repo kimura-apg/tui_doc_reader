@@ -12,13 +12,22 @@ Markdown / AsciiDoc を端末で綺麗に読むための TUI ビューアです�
 
 ## インストール
 
+[Rust](https://rustup.rs/) 1.89 以降が必要です。
+
 ```sh
-git clone https://github.com/kimura-apg/tui_doc_reader ~/Development/tui_doc_reader
-cd ~/Development/tui_doc_reader
-cargo install --path .
+cargo install --git https://github.com/kimura-apg/tui_doc_reader --locked
 ```
 
-`~/.cargo/bin/tdr` が作られます。
+`~/.cargo/bin/tdr` が作られます。`command not found` になる場合は、`~/.cargo/bin` を `PATH` に追加してください。
+
+開発する場合は、clone してからインストールします。
+
+```sh
+git clone https://github.com/kimura-apg/tui_doc_reader ~/Development/tui_doc_reader
+cargo install --path ~/Development/tui_doc_reader --locked
+```
+
+アンインストールは `cargo uninstall tui_doc_reader` です。
 
 ## 使い方
 
@@ -36,7 +45,7 @@ tdr samples/index.md  # 動作確認用のサンプル
 tdr update
 ```
 
-`~/Development/tui_doc_reader`（環境変数 `TDR_DIR` で変更可）で `git pull --ff-only` を実行し、`cargo install --path . --locked --force` で入れ直します。`git` と `cargo` が必要です。clone の作業ツリーに未コミットの変更があって pull できない場合は、先に退避してください。
+`~/Development/tui_doc_reader`（環境変数 `TDR_DIR` で変更可）に clone があれば、`git pull --ff-only` の後に `cargo install --path` で入れ直します。clone がなければ `cargo install --git` で最新版を入れます。`git` と `cargo` が必要です。clone に未コミットの変更があって pull できない場合は、先に退避してください。
 
 ## キーバインド
 
@@ -151,3 +160,7 @@ tree = false  # true でファイルを開くときもツリーを表示
 cargo build
 cargo test
 ```
+
+## ライセンス
+
+[MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のいずれかを選んで利用できます。
