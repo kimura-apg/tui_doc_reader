@@ -1,4 +1,4 @@
-use crate::doc::{dim, Block, Seg};
+use crate::doc::{Kind, dim, Block, Seg};
 use crate::mermaid;
 use ratatui::style::{Color, Modifier, Style};
 use std::sync::LazyLock;
@@ -17,7 +17,10 @@ pub fn code_blocks(lang: &str, code: &str, indent: &str) -> Vec<Block> {
     if lang.eq_ignore_ascii_case("mermaid") {
         if let Some(lines) = mermaid::render(code) {
             let style = Style::default().fg(Color::Rgb(140, 220, 200));
-            return lines.into_iter().map(|l| Block::nowrap(indent, vec![Seg::new(l, style)], None)).collect();
+            return lines
+                .into_iter()
+                .map(|l| Block { kind: Kind::Fixed, ..Block::nowrap(indent, vec![Seg::new(l, style)], None) })
+                .collect();
         }
     }
     let ss = &*SYNTAXES;

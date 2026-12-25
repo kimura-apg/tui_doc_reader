@@ -707,7 +707,7 @@ mod tests {
 
     fn render(src: &str) -> String {
         let doc = parse(src, Path::new("."));
-        layout(&doc, 100)
+        layout(&doc, 100, true)
             .iter()
             .map(|l| l.segs.iter().map(|s| s.text.as_str()).collect::<String>().trim_end().to_string())
             .filter(|l| !l.is_empty())

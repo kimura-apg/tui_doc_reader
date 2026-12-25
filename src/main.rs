@@ -2,13 +2,14 @@ mod adoc;
 mod adoc_pre;
 mod adoc_table;
 mod code;
+mod config;
 mod doc;
 mod explorer;
 mod md;
 mod mermaid;
 mod table;
 
-use doc::{DLine, Doc, layout, normalize_anchor};
+use doc::{DLine, Doc, Kind, layout, normalize_anchor};
 use explorer::{Tree, is_doc};
 use ratatui::{
     DefaultTerminal, Frame,
@@ -69,6 +70,10 @@ struct App {
     visual: Option<(bool, usize, usize)>,
     status: String,
     quit: bool,
+    wrap: bool,
+    hscroll: usize,
+    hmax: usize,
+    help: bool,
 }
 
 fn load(path: &Path) -> Result<Doc, String> {
@@ -139,6 +144,10 @@ impl App {
             visual: None,
             status: String::new(),
             quit: false,
+            wrap: true,
+            hscroll: 0,
+            hmax: 0,
+            help: false,
         })
     }
 
@@ -148,7 +157,7 @@ impl App {
         }
         let block = self.lines.get(self.cursor).map(|l| l.block);
         self.width = width;
-        self.lines = layout(&self.doc, width);
+        self.lines = layout(&self.doc, width, self.wrap);
         if let Some(b) = block {
             self.cursor = self.lines.iter().position(|l| l.block >= b).unwrap_or(0);
         }
@@ -166,6 +175,67 @@ impl App {
         self.scroll = self.scroll.min(last);
         let n = self.lines.get(self.cursor).map_or(0, nchars);
         self.col = self.col.min(n.saturating_sub(1));
+    }
+
+    fn apply(&mut self, config: config::Config) {
+        self.wrap = config.wrap;
+        self.tree_visible |= config.tree && self.tree.is_some();
+    }
+
+    fn toggle_wrap(&mut self) {
+        self.wrap = !self.wrap;
+        self.width = 0;
+        self.hscroll = 0;
+        self.visual = None;
+        self.status = if self.wrap { "画面内に収めて表示".into() } else { "横スクロール表示".into() };
+    }
+
+    /// Wrapped paragraphs and rules already fit the screen, so they stay put while the rest scrolls.
+    fn shift(&self, l: &DLine) -> usize {
+        match self.doc.blocks.get(l.block).map(|b| &b.kind) {
+            Some(Kind::Wrap | Kind::Rule(_)) => 0,
+            _ => self.hscroll,
+        }
+    }
+
+    /// Scrolls sideways so the character at `col` on the cursor line is visible.
+    fn reveal_col(&mut self) {
+        let Some(line) = self.lines.get(self.cursor).filter(|l| !self.wrap && !matches!(self.doc.blocks[l.block].kind, Kind::Wrap | Kind::Rule(_))) else { return };
+        let x: usize = line
+            .segs
+            .iter()
+            .flat_map(|s| s.text.chars())
+            .take(self.col)
+            .map(|c| c.width().unwrap_or(0))
+            .sum();
+        let view = self.width.max(1);
+        if x < self.hscroll {
+            self.hscroll = x;
+        } else if x + 2 > self.hscroll + view {
+            self.hscroll = (x + 2).saturating_sub(view);
+        }
+    }
+
+    fn horizontal(&mut self, dir: isize) {
+        if self.link_step(dir) {
+            self.reveal_col();
+        } else if self.wrap || self.visual.is_some() {
+            self.col = self.col.saturating_add_signed(dir);
+            self.clamp();
+            self.reveal_col();
+        } else {
+            self.hscroll = self.hscroll.saturating_add_signed(dir * HSTEP).min(self.hmax);
+        }
+    }
+
+    fn line_edge(&mut self, end: bool) {
+        if self.wrap || self.visual.is_some() {
+            self.col = if end { usize::MAX } else { 0 };
+            self.clamp();
+            self.reveal_col();
+        } else {
+            self.hscroll = if end { self.hmax } else { 0 };
+        }
     }
 
     fn move_by(&mut self, d: isize) {
@@ -211,6 +281,7 @@ impl App {
                 self.cursor = i as usize;
                 self.clamp();
                 self.snap_link();
+                self.reveal_col();
                 return;
             }
             i += dir;
@@ -359,6 +430,7 @@ impl App {
         }
         self.visual = None;
         self.col = 0;
+        self.hscroll = 0;
         self.path = path;
         self.doc = doc;
         self.lines.clear();
@@ -409,8 +481,18 @@ impl App {
             }
             return;
         }
+        if self.help {
+            if matches!(k.code, KeyCode::Char('?' | 'q') | KeyCode::Esc) {
+                self.help = false;
+            }
+            return;
+        }
         self.status.clear();
         match k.code {
+            KeyCode::Char('?') => {
+                self.help = true;
+                return;
+            }
             KeyCode::Char('e') if self.tree.is_some() => {
                 self.tree_visible = !self.tree_visible;
                 self.tree_focus = self.tree_visible;
@@ -444,22 +526,11 @@ impl App {
             KeyCode::Char('v') => self.toggle_visual(false),
             KeyCode::Char('V') => self.toggle_visual(true),
             KeyCode::Char('y') if self.visual.is_some() => self.yank(),
-            KeyCode::Char('h') | KeyCode::Left => {
-                if !self.link_step(-1) {
-                    self.col = self.col.saturating_sub(1);
-                }
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                if !self.link_step(1) {
-                    self.col += 1;
-                    self.clamp();
-                }
-            }
-            KeyCode::Char('0') => self.col = 0,
-            KeyCode::Char('$') => {
-                self.col = usize::MAX;
-                self.clamp();
-            }
+            KeyCode::Char('h') | KeyCode::Left => self.horizontal(-1),
+            KeyCode::Char('l') | KeyCode::Right => self.horizontal(1),
+            KeyCode::Char('0') => self.line_edge(false),
+            KeyCode::Char('$') => self.line_edge(true),
+            KeyCode::Char('w') => self.toggle_wrap(),
             KeyCode::Char('n') => self.jump_link(1),
             KeyCode::Char('N') => self.jump_link(-1),
             KeyCode::Char('d') if ctrl => self.move_by(page / 2),
@@ -538,6 +609,12 @@ impl App {
     }
 
     fn mouse(&mut self, kind: MouseEventKind, col: u16, row: u16) {
+        if self.help {
+            if matches!(kind, MouseEventKind::Down(_)) {
+                self.help = false;
+            }
+            return;
+        }
         if let Some(m) = &self.menu {
             if let MouseEventKind::Down(MouseButton::Left) = kind {
                 let a = self.menu_area;
@@ -584,7 +661,7 @@ impl App {
                 if (row as usize) < self.height && i < self.lines.len() {
                     self.cursor = i;
                     let x = (col - self.tree_w) as usize;
-                    let (ci, link) = hit(&self.lines[i], x.saturating_sub(self.gutter + 1));
+                    let (ci, link) = hit(&self.lines[i], x.saturating_sub(self.gutter + 1) + self.shift(&self.lines[i]));
                     self.col = ci;
                     self.clamp();
                     if let Some(url) = link.filter(|_| x > self.gutter) {
@@ -597,6 +674,8 @@ impl App {
                 self.scroll = (self.scroll + 3).min(self.lines.len().saturating_sub(1))
             }
             MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_sub(3),
+            MouseEventKind::ScrollRight => self.hscroll = (self.hscroll + 3).min(self.hmax),
+            MouseEventKind::ScrollLeft => self.hscroll = self.hscroll.saturating_sub(3),
             _ => {}
         }
     }
@@ -624,6 +703,14 @@ impl App {
             self.relayout(text_width(gutter));
         }
         self.gutter = gutter;
+        let view = (docr.width as usize).saturating_sub(gutter + 1);
+        self.hmax = if self.wrap {
+            0
+        } else {
+            let widest = self.lines.iter().map(|l| l.segs.iter().map(|s| s.text.width()).sum()).max().unwrap_or(0);
+            usize::saturating_sub(widest, view)
+        };
+        self.hscroll = self.hscroll.min(self.hmax);
         let sel_gutter = Style::default()
             .bg(Color::Rgb(58, 62, 78))
             .fg(Color::Rgb(200, 200, 215));
@@ -642,10 +729,10 @@ impl App {
                     Span::raw(" "),
                 ];
                 let cur = (self.visual.is_some() && i == self.cursor).then_some(self.col);
-                spans.extend(spans_for(l, sel, cur, Color::Rgb(70, 76, 110)));
+                spans.extend(skip_columns(spans_for(l, sel, cur, Color::Rgb(70, 76, 110)), self.shift(l)));
                 if let Some(bg) = l.bg {
                     let used: usize = l.segs.iter().map(|s| s.text.width()).sum();
-                    let pad = (docr.width as usize).saturating_sub(gutter + 1 + used);
+                    let pad = view.saturating_sub(used.saturating_sub(self.shift(l)));
                     spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
                 }
                 Line::from(spans)
@@ -706,7 +793,7 @@ impl App {
 
         let status = if self.status.is_empty() {
             format!(
-                " {}  {}/{}  [Enter]操作 [Space]遷移 [n/N]リンク [v/V]選択 [y]ヤンク [H/L]ペイン [q]終了",
+                " {}  {}/{}  [Enter]操作 [Space]遷移 [n/N]リンク [v/V]選択 [y]ヤンク [H/L]ペイン [w]折返し [?]ヘルプ [q]終了",
                 self.path.display(),
                 self.cursor + 1,
                 self.lines.len()
@@ -747,6 +834,17 @@ impl App {
             f.render_widget(Clear, area);
             f.render_stateful_widget(list, area, &mut m.state);
         }
+
+        if self.help {
+            let area = f.area();
+            let w = (HELP.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4).min(area.width);
+            let h = (HELP.len() as u16 + 2).min(area.height);
+            let popup = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+            let text: Vec<Line> = HELP.iter().map(|l| Line::raw(format!(" {l}"))).collect();
+            let block = Block::default().borders(Borders::ALL).title(" ヘルプ (? / Esc / q で閉じる) ");
+            f.render_widget(Clear, popup);
+            f.render_widget(Paragraph::new(text).block(block), popup);
+        }
     }
 }
 
@@ -754,7 +852,8 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
     let mut last = None;
     while !app.quit {
         // wide chars make ratatui's diff drift from the terminal when the pane layout changes
-        let sig = (app.tree_visible, app.path.clone(), app.menu.is_some(), term.size()?, app.cursor, app.scroll);
+        let overlay = (app.menu.is_some(), app.help);
+        let sig = (app.tree_visible, app.path.clone(), overlay, term.size()?, app.cursor, app.scroll, app.hscroll, app.wrap);
         if last.as_ref() != Some(&sig) {
             term.clear()?;
             last = Some(sig);
@@ -798,13 +897,16 @@ fn main() -> std::io::Result<()> {
         std::process::exit(self_update());
     }
     let path = std::fs::canonicalize(&arg).unwrap_or_else(|_| PathBuf::from(&arg));
-    let app = match App::new(path) {
+    let mut app = match App::new(path) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
+    let (config, warning) = config::load();
+    app.apply(config);
+    app.status = warning.unwrap_or_default();
     let mut term = ratatui::init();
     execute!(std::io::stdout(), EnableMouseCapture)?;
     let res = run(&mut term, app);
@@ -812,6 +914,52 @@ fn main() -> std::io::Result<()> {
     ratatui::restore();
     res
 }
+
+fn skip_columns(spans: Vec<Span<'static>>, mut skip: usize) -> Vec<Span<'static>> {
+    let mut out = vec![];
+    for span in spans {
+        if skip == 0 {
+            out.push(span);
+            continue;
+        }
+        let mut chars = span.content.chars();
+        let mut cut_wide = 0;
+        while skip > 0 {
+            let Some(c) = chars.next() else { break };
+            let w = c.width().unwrap_or(0);
+            cut_wide = w.saturating_sub(skip);
+            skip = skip.saturating_sub(w);
+        }
+        // a half-hidden wide char leaves blank cells so columns stay aligned
+        let text = format!("{}{}", " ".repeat(cut_wide), chars.as_str());
+        out.push(Span::styled(text, span.style));
+    }
+    out
+}
+
+const HSTEP: isize = 8;
+
+const HELP: &[&str] = &[
+    "j / k, ↑ / ↓     行移動",
+    "g / G            先頭 / 末尾",
+    "Ctrl+d / Ctrl+u  半ページ移動",
+    "PageUp / Down    ページ移動",
+    "h / l, ← / →     リンク選択・横移動",
+    "0 / $            行頭 / 行末、左端 / 右端",
+    "w                画面内に収める / 横スクロール",
+    "n / N            次 / 前のリンク行",
+    "Space            リンクへ移動 (なければページ送り)",
+    "Enter            操作リスト",
+    "Ctrl+o / Ctrl+i  戻る / 進む",
+    "v / V, y         選択 (文字 / 行), ヤンク",
+    "e                ツリー表示の切り替え",
+    "H / L            ツリー / 文書へ移動",
+    "q                終了",
+    "",
+    "設定: ~/.config/tdr/config.toml",
+    "  wrap = true    起動時に画面内に収める",
+    "  tree = false   ファイルを開くときにツリーを表示",
+];
 
 fn nchars(l: &DLine) -> usize {
     l.segs.iter().map(|s| s.text.chars().count()).sum()
