@@ -2,10 +2,12 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Modifier, Style},
+    text::Span,
     widgets::Clear,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::heading::{self, Image};
 use crate::table::{Table, UNBOUNDED, table_lines};
 
 #[derive(Clone)]
@@ -28,6 +30,8 @@ pub enum Kind {
     Fixed,
     Rule(char),
     Table(Table),
+    /// wraps like `Wrap`, and may be drawn large
+    Heading(u8),
 }
 
 pub struct Block {
@@ -53,6 +57,8 @@ pub struct Doc {
 }
 
 pub struct DLine {
+    /// image covering this row, and which of its rows
+    pub big: Option<(Image, u8)>,
     pub segs: Vec<Seg>,
     pub bg: Option<Color>,
     pub block: usize,
@@ -198,7 +204,7 @@ fn wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
         let p = if i == 0 { &b.prefix } else { &b.cont };
         let mut segs = vec![Seg::new(p.clone(), dim())];
         segs.extend(l);
-        out.push(DLine { segs, bg: b.bg, block: bi });
+        out.push(DLine { big: None, segs, bg: b.bg, block: bi });
     }
 }
 
@@ -221,7 +227,7 @@ fn hard_wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
             let w = c.width().unwrap_or(0);
             if used + w > room {
                 segs.push(Seg { text: seg.text[start..i].into(), ..seg.clone() });
-                out.push(DLine { segs: std::mem::replace(&mut segs, vec![Seg::new(b.cont.clone(), dim())]), bg: b.bg, block: bi });
+                out.push(DLine { big: None, segs: std::mem::replace(&mut segs, vec![Seg::new(b.cont.clone(), dim())]), bg: b.bg, block: bi });
                 start = i;
                 used = 0;
             }
@@ -229,7 +235,20 @@ fn hard_wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
         }
         segs.push(Seg { text: seg.text[start..].into(), ..seg.clone() });
     }
-    out.push(DLine { segs, bg: b.bg, block: bi });
+    out.push(DLine { big: None, segs, bg: b.bg, block: bi });
+}
+
+fn heading_image(b: &Block, level: u8, width: usize) -> Option<Image> {
+    if b.segs.iter().any(|s| s.link.is_some()) {
+        return None;
+    }
+    let text: String = b.segs.iter().map(|s| s.text.as_str()).collect();
+    heading::image(&text, level, width.saturating_sub(b.prefix.width()))
+}
+
+pub fn image_span(image: Image, row: u8) -> Span<'static> {
+    let [_, r, g, b] = image.id.to_be_bytes();
+    Span::styled(heading::placeholder(row, image.cols), Style::default().fg(Color::Rgb(r, g, b)))
 }
 
 fn layout_with(blocks: &[Block], width: usize, text_width: usize, wrap_code: bool) -> Vec<DLine> {
@@ -237,6 +256,7 @@ fn layout_with(blocks: &[Block], width: usize, text_width: usize, wrap_code: boo
     for (bi, b) in blocks.iter().enumerate() {
         match &b.kind {
             Kind::Rule(c) => out.push(DLine {
+                big: None,
                 segs: vec![Seg::new(c.to_string().repeat(width), dim())],
                 bg: None,
                 block: bi,
@@ -245,10 +265,19 @@ fn layout_with(blocks: &[Block], width: usize, text_width: usize, wrap_code: boo
             Kind::NoWrap | Kind::Fixed => {
                 let mut segs = vec![Seg::new(b.prefix.clone(), dim())];
                 segs.extend(b.segs.iter().cloned());
-                out.push(DLine { segs, bg: b.bg, block: bi });
+                out.push(DLine { big: None, segs, bg: b.bg, block: bi });
             }
             Kind::Wrap => wrap(b, text_width, bi, &mut out),
             Kind::Table(t) => table_lines(t, &b.prefix, text_width, bi, &mut out),
+            Kind::Heading(level) => match heading_image(b, *level, width) {
+                Some(image) => {
+                    for row in 0..image.rows {
+                        let segs = if row == 0 { b.segs.clone() } else { vec![] };
+                        out.push(DLine { big: Some((image, row)), segs, bg: None, block: bi });
+                    }
+                }
+                None => wrap(b, text_width, bi, &mut out),
+            },
         }
     }
     out

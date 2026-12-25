@@ -1,4 +1,4 @@
-//! Block editor: every block stays rendered except the one being typed in, which shows its source.
+//! Block editor: the block being typed in keeps its rendered look, with markup hidden.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,9 +11,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
-use crate::doc::{DLine, layout};
+use crate::doc::{DLine, image_span, layout};
+use crate::rich::{Kind, View, project};
 use crate::{adoc, md};
 
 const UNDO_LIMIT: usize = 200;
@@ -53,7 +54,8 @@ fn is_heading(line: &str, adoc: bool) -> bool {
 impl Source {
     pub fn parse(src: &str, adoc: bool) -> Self {
         let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
-        let final_newline = src.ends_with('\n');
+        // an empty file gains a final newline once something is typed
+        let final_newline = src.is_empty() || src.ends_with('\n');
         let mut lines: Vec<&str> = src.split('\n').collect();
         if final_newline {
             lines.pop();
@@ -166,13 +168,13 @@ fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
     result
 }
 
-struct Marker {
+pub(crate) struct Marker {
     /// text that opens the next item
     next: String,
-    len: usize,
+    pub(crate) len: usize,
 }
 
-fn list_marker(line: &str, adoc: bool) -> Option<Marker> {
+pub(crate) fn list_marker(line: &str, adoc: bool) -> Option<Marker> {
     let indent = line.len() - line.trim_start().len();
     let s = &line[indent..];
     let digits = s.bytes().take_while(u8::is_ascii_digit).count();
@@ -210,50 +212,48 @@ fn is_table(text: &str) -> bool {
     text.lines().any(|l| l.trim() == "|===") || text.lines().next().is_some_and(|l| l.trim_start().starts_with('|'))
 }
 
-fn empty_row(row: &str) -> String {
-    let cells = row.matches('|').count().saturating_sub(1).max(1);
-    format!("|{}", "  |".repeat(cells))
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cmd {
+    /// turns the current line into a prefixed one
+    Line(&'static str, &'static str),
+    Block(&'static str, &'static str),
+    Table,
+    Link,
 }
 
-/// Byte offset of the first character of every table cell in the block.
-fn cell_starts(text: &str) -> Vec<usize> {
-    let mut out = vec![];
-    let mut at = 0;
-    for line in text.split('\n') {
-        let t = line.trim();
-        let rule = !t.is_empty() && t.chars().all(|c| "|-: ".contains(c));
-        if t != "|===" && !rule {
-            let closed = t.ends_with('|') && t.starts_with('|') && t.len() > 1;
-            for (i, _) in line.match_indices('|') {
-                if closed && i + 1 == line.trim_end().len() {
-                    continue;
-                }
-                let after = i + 1;
-                out.push(at + after + usize::from(line[after..].starts_with(' ')));
-            }
-        }
-        at += line.len() + 1;
-    }
-    out
-}
-
-const INSERTS: [(&str, &str, &str); 11] = [
-    ("見出し 1", "# ", "= "),
-    ("見出し 2", "## ", "== "),
-    ("見出し 3", "### ", "=== "),
-    ("箇条書き", "- ", "* "),
-    ("番号付きリスト", "1. ", ". "),
-    ("チェックリスト", "- [ ] ", "* [ ] "),
-    ("引用", "> ", "[quote]\n____\n\n____"),
-    ("コード", "```\n\n```", "[source]\n----\n\n----"),
-    ("表", "| 列1 | 列2 |\n|---|---|\n|  |  |", "[%header]\n|===\n|列1 |列2\n\n| |\n|==="),
-    ("区切り線", "---", "'''"),
-    ("Mermaid", "```mermaid\nflowchart TD\n  A --> B\n```", "[mermaid]\n----\nflowchart TD\n  A --> B\n----"),
+/// (name typed after `/`, label, action)
+const COMMANDS: [(&str, &str, Cmd); 14] = [
+    ("h1", "見出し 1", Cmd::Line("# ", "= ")),
+    ("h2", "見出し 2", Cmd::Line("## ", "== ")),
+    ("h3", "見出し 3", Cmd::Line("### ", "=== ")),
+    ("text", "本文", Cmd::Line("", "")),
+    ("bullet", "箇条書き", Cmd::Line("- ", "* ")),
+    ("number", "番号付きリスト", Cmd::Line("1. ", ". ")),
+    ("todo", "チェックリスト", Cmd::Line("- [ ] ", "* [ ] ")),
+    ("quote", "引用", Cmd::Block("> ", "[quote]\n____\n\n____")),
+    ("table", "表", Cmd::Table),
+    ("link", "リンク", Cmd::Link),
+    ("code", "コード", Cmd::Block("```\n\n```", "[source]\n----\n\n----")),
+    ("divider", "区切り線", Cmd::Block("---", "'''")),
+    ("mermaid", "Mermaid", Cmd::Block("```mermaid\nflowchart TD\n  A --> B\n```", "[mermaid]\n----\nflowchart TD\n  A --> B\n----")),
+    ("note", "注記", Cmd::Block("> **Note:** ", "NOTE: ")),
 ];
 
-/// Where typing should start after inserting a template.
-fn template_cursor(text: &str) -> usize {
-    text.find("\n\n").map(|i| i + 1).or_else(|| text.find("  |").map(|i| i + 1)).unwrap_or(text.len())
+fn matching(query: &str) -> Vec<usize> {
+    let q = query.to_lowercase();
+    let hit = |i: &usize| COMMANDS[*i].0.starts_with(&q) || COMMANDS[*i].1.to_lowercase().contains(&q);
+    (0..COMMANDS.len()).filter(hit).collect()
+}
+
+fn table_template(adoc: bool, cols: usize, rows: usize) -> String {
+    let head: Vec<String> = (1..=cols).map(|i| format!("列{i}")).collect();
+    if adoc {
+        let row = format!("\n{}", vec!["|"; cols].join(" "));
+        format!("[%header]\n|===\n|{}\n{}\n|===", head.join(" |"), row.repeat(rows))
+    } else {
+        let row = format!("\n|{}", "  |".repeat(cols));
+        format!("| {} |\n|{}{}", head.join(" | "), "---|".repeat(cols), row.repeat(rows))
+    }
 }
 
 pub enum Outcome {
@@ -263,11 +263,30 @@ pub enum Outcome {
     Quit,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum FormKind {
+    Table,
+    Link,
+}
+
+#[derive(PartialEq)]
+struct Form {
+    kind: FormKind,
+    fields: [(&'static str, String); 2],
+    focus: usize,
+    /// source range the result replaces
+    range: (usize, usize),
+}
+
 #[derive(Default, PartialEq)]
 enum Prompt {
     #[default]
     None,
-    Insert(usize),
+    Slash {
+        query: String,
+        selected: usize,
+    },
+    Form(Form),
     Unsaved {
         quit: bool,
     },
@@ -293,8 +312,12 @@ pub struct Editor {
     typing: bool,
     overwrite: bool,
     cache: HashMap<String, Vec<DLine>>,
+    /// block whose source is shown verbatim
+    raw: Option<usize>,
     width: usize,
     area: Rect,
+    /// columns the edited block is scrolled sideways
+    shift: usize,
     /// (block, rendered line within it) for every screen row of the last draw
     rows: Vec<(usize, usize)>,
 }
@@ -322,8 +345,10 @@ impl Editor {
             typing: false,
             overwrite: false,
             cache: HashMap::new(),
+            raw: None,
             width: 80,
             area: Rect::default(),
+            shift: 0,
             rows: vec![],
         })
     }
@@ -360,7 +385,8 @@ impl Editor {
                 break;
             }
         }
-        self.cursor = Some(self.source.chunks[self.sel].text.len());
+        self.cursor = Some(self.text().len());
+        self.snap();
     }
 
     pub fn view_line(&mut self) -> usize {
@@ -369,6 +395,18 @@ impl Editor {
 
     fn text(&self) -> &str {
         &self.source.chunks[self.sel].text
+    }
+
+    fn view(&self) -> View {
+        project(self.text(), self.adoc, self.width, self.raw == Some(self.sel))
+    }
+
+    /// Moves the cursor out of hidden fences and delimiters.
+    fn snap(&mut self) {
+        if let Some(at) = self.cursor {
+            let at = at.min(self.text().len());
+            self.cursor = Some(self.view().snap(at));
+        }
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -400,7 +438,9 @@ impl Editor {
     }
 
     pub fn paste(&mut self, s: &str) {
-        if self.cursor.is_some() && self.prompt == Prompt::None {
+        if let Prompt::Form(form) = &mut self.prompt {
+            form.fields[form.focus].1.push_str(s.trim());
+        } else if self.cursor.is_some() && self.prompt == Prompt::None {
             self.checkpoint();
             self.insert_str(&s.replace("\r\n", "\n").replace('\r', "\n"));
             self.follow = true;
@@ -438,31 +478,70 @@ impl Editor {
         open.is_some()
     }
 
+    /// Adds an empty row below the current one, or leaves the table from an empty last row.
+    fn table_enter(&mut self, at: usize) {
+        let (start, end) = self.line_at(at);
+        let line = self.text()[start..end].trim_end().to_string();
+        let blank = line.chars().all(|c| c == '|' || c.is_whitespace());
+        let cols = self.view().rows.iter().map(|r| r.regions.len()).max().unwrap_or(1);
+        let last = self.text()[end..].lines().all(|l| l.is_empty() || l == "|===");
+        if blank && last {
+            let rest = self.text()[end..].to_string();
+            self.source.chunks[self.sel].text.truncate(start.saturating_sub(1));
+            self.source.chunks[self.sel].text.push_str(&rest);
+            return self.new_block(self.sel + 1, String::new(), 0);
+        }
+        let row = if self.adoc { vec!["|"; cols].join(" ") + " " } else { format!("|{}", "  |".repeat(cols)) };
+        // a markdown header must stay directly above its separator
+        let mut after = end;
+        if !self.adoc && self.text()[..start].trim().is_empty() {
+            after = self.text()[end + 1..].find('\n').map_or(self.text().len(), |i| end + 1 + i);
+        }
+        self.source.chunks[self.sel].text.insert_str(after, &format!("\n{row}"));
+        let first = self.view().regions().find(|(_, r, _)| r.from > after).map(|(_, r, _)| r.from);
+        self.cursor = first.or(Some(after + 1));
+    }
+
     fn enter(&mut self) {
-        let Some(at) = self.cursor else { return };
+        let Some(mut at) = self.cursor else { return };
         self.checkpoint();
+        let view = self.view();
+        let here = view.region(at).and_then(|i| view.nth(i));
+        match here.map(|(_, _, k)| k) {
+            Some(Kind::Table) => return self.table_enter(at),
+            Some(Kind::Raw) => return self.insert_str("\n"),
+            _ => {}
+        }
+        // splitting inside bold, code or a link must not leave half a marker on either side
+        if let Some(m) = view.marks.iter().find(|m| at >= m.inner && at <= m.close) {
+            if m.url.is_some() || at == m.close {
+                at = m.end;
+            } else if at == m.inner {
+                at = m.open;
+            } else {
+                let closer = self.text()[m.close..m.end].to_string();
+                let opener = self.text()[m.open..m.inner].to_string();
+                self.source.chunks[self.sel].text.insert_str(at, &format!("{closer}{opener}"));
+                at += closer.len();
+            }
+            self.cursor = Some(at);
+        }
+        let (start, end) = self.line_at(at);
+        let line = self.text()[start..end].to_string();
+        let fence = line.trim();
+        let opening = !self.in_fence(start) && at == end && self.text()[end..].is_empty();
+        if opening && (!self.adoc && fence.starts_with("```") || self.adoc && fence == "----") {
+            let close = if self.adoc { fence.to_string() } else { "```".to_string() };
+            self.insert_str(&format!("\n\n{close}"));
+            self.cursor = Some(at + 1);
+            return;
+        }
         let (start, end) = self.line_at(at);
         let line = self.text()[start..end].to_string();
         let indent = line.len() - line.trim_start().len();
         if self.in_fence(at) {
             let pad = format!("\n{}", &line[..indent.min(at - start)]);
             return self.insert_str(&pad);
-        }
-        if is_table(self.text()) {
-            if at == self.text().len() && line.trim() == empty_row(&line) {
-                // a second Enter on an empty last row leaves the table
-                let cut = start.saturating_sub(1);
-                self.source.chunks[self.sel].text.truncate(cut);
-                return self.new_block(self.sel + 1, String::new(), 0);
-            }
-            if line.starts_with('|') && line.trim_end().ends_with('|') && line.trim() != "|===" {
-                let row = format!("\n{}", empty_row(&line));
-                self.cursor = Some(end);
-                self.insert_str(&row);
-                self.cursor = Some(end + 3.min(row.len()));
-                return;
-            }
-            return self.insert_str("\n");
         }
         if let Some(m) = list_marker(&line, self.adoc).filter(|m| at - start >= m.len) {
             if line.len() == m.len {
@@ -496,19 +575,60 @@ impl Editor {
         self.new_block(self.sel + 1, tail, 0);
     }
 
+    /// Removes one shown character, together with the markup left empty by it.
+    fn erase(&mut self, view: &View, mut from: usize, mut to: usize) {
+        while let Some(m) = view.marks.iter().find(|m| m.inner == from && m.close == to) {
+            (from, to) = (m.open, m.end);
+        }
+        self.replace_range(from, to, "");
+    }
+
     fn backspace(&mut self) {
         let Some(at) = self.cursor else { return };
-        if let Some(c) = self.text()[..at].chars().next_back() {
+        let view = self.view();
+        if let Some((from, to)) = view.before(at) {
             if !self.typing {
                 self.checkpoint();
                 self.typing = true;
             }
-            return self.replace_range(at - c.len_utf8(), at, "");
+            return self.erase(&view, from, to);
         }
+        let Some(index) = view.region(at) else { return };
+        let Some((_, region, kind)) = view.nth(index) else { return };
+        let previous = index.checked_sub(1).and_then(|i| view.nth(i));
+        let (start, end) = self.line_at(region.from);
+        match (kind, previous) {
+            (Kind::Table, _) => self.cursor = Some(previous.map_or(at, |(_, p, _)| p.to)),
+            (Kind::Raw, _) if at > 0 => {
+                self.checkpoint();
+                let from = at - self.text()[..at].chars().next_back().map_or(0, char::len_utf8);
+                self.replace_range(from, at, "");
+            }
+            // a heading, list or quote marker goes first, leaving plain text
+            (Kind::Text, _) if region.from > start && self.text()[start..region.from].trim() != "" => {
+                self.checkpoint();
+                self.replace_range(start, region.from, "");
+            }
+            (Kind::Text | Kind::Code, Some((_, p, k))) if k == kind && self.text()[p.to..start].trim_matches('\n').is_empty() => {
+                self.checkpoint();
+                self.replace_range(p.to, region.from, "");
+            }
+            (Kind::Code, _) if previous.is_none() && self.text().lines().count() <= 3 && region.from == end => {
+                self.checkpoint();
+                self.source.chunks[self.sel].text.clear();
+                self.cursor = Some(0);
+            }
+            (_, Some((_, p, _))) => self.cursor = Some(p.to),
+            _ => self.join_previous(),
+        }
+    }
+
+    fn join_previous(&mut self) {
         if self.sel == 0 {
             if self.text().is_empty() && self.source.chunks.len() > 1 {
                 self.checkpoint();
                 self.source.remove(0);
+                self.cursor = Some(0);
             }
             return;
         }
@@ -531,28 +651,30 @@ impl Editor {
 
     fn delete(&mut self) {
         let Some(at) = self.cursor else { return };
-        if let Some(c) = self.text()[at..].chars().next() {
+        let view = self.view();
+        if let Some((from, to)) = view.after(at) {
             self.checkpoint();
-            self.replace_range(at, at + c.len_utf8(), "");
+            self.erase(&view, from, to);
         }
     }
 
     fn tab(&mut self, back: bool) {
         let Some(at) = self.cursor else { return };
-        if is_table(self.text()) && !self.in_fence(at) {
-            let cells = cell_starts(self.text());
+        let view = self.view();
+        if view.region(at).and_then(|i| view.nth(i)).is_some_and(|(_, _, k)| k == Kind::Table) {
+            let cells: Vec<usize> = view.regions().filter(|r| r.2 == Kind::Table).map(|r| r.1.from).collect();
             let next = if back { cells.iter().rev().find(|&&c| c < at) } else { cells.iter().find(|&&c| c > at) };
-            if let Some(&c) = next {
-                self.cursor = Some(c);
-                return;
-            }
-            let markdown_row = self.text().lines().last().filter(|l| l.starts_with('|') && l.trim_end().ends_with('|')).map(empty_row);
-            if let Some(row) = markdown_row.filter(|_| !back) {
-                self.checkpoint();
-                let end = self.text().len();
-                self.cursor = Some(end);
-                self.insert_str(&format!("\n{row}"));
-                self.cursor = Some(end + 3);
+            match next {
+                Some(&c) => self.cursor = Some(c),
+                None if !back => {
+                    self.checkpoint();
+                    let body = self.text().trim_end_matches("\n|===").len();
+                    let cols = view.rows.iter().map(|r| r.regions.len()).max().unwrap_or(1);
+                    let row = if self.adoc { vec!["|"; cols].join(" ") + " " } else { format!("|{}", "  |".repeat(cols)) };
+                    self.source.chunks[self.sel].text.insert_str(body, &format!("\n{row}"));
+                    self.cursor = self.view().regions().find(|(_, r, _)| r.from > body).map(|(_, r, _)| r.from);
+                }
+                None => {}
             }
             return;
         }
@@ -588,52 +710,55 @@ impl Editor {
         true
     }
 
+    /// Enters the neighbouring block from its top or bottom edge.
+    fn cross(&mut self, down: bool, x: Option<usize>) {
+        let next = if down { self.sel + 1 } else { self.sel.wrapping_sub(1) };
+        if next >= self.source.chunks.len() {
+            return;
+        }
+        self.sel = next;
+        let view = self.view();
+        let regions: Vec<_> = view.regions().collect();
+        let Some(&(row, region, _)) = (if down { regions.first() } else { regions.last() }) else { return };
+        self.cursor = match x {
+            Some(x) => view.offset_at(row, x),
+            None => Some(if down { region.from } else { region.to }),
+        };
+    }
+
     fn vertical(&mut self, down: bool) {
         let Some(at) = self.cursor else { return };
-        let (start, end) = self.line_at(at);
-        let x = self.text()[start..at].width();
-        let target = if down {
-            (end < self.text().len()).then(|| self.line_at(end + 1))
-        } else {
-            (start > 0).then(|| self.line_at(start - 1))
-        };
-        let (start, end) = match target {
-            Some(range) => range,
-            None => {
-                let next = if down { self.sel + 1 } else { self.sel.wrapping_sub(1) };
-                if next >= self.source.chunks.len() {
-                    return;
-                }
-                self.sel = next;
-                let edge = if down { 0 } else { self.text().len() };
-                self.line_at(edge)
-            }
-        };
-        let mut used = 0;
-        let offset = self.text()[start..end]
-            .char_indices()
-            .find(|(_, c)| {
-                used += c.width().unwrap_or(0);
-                used > x
-            })
-            .map_or(end - start, |(i, _)| i);
-        self.cursor = Some(start + offset);
+        let view = self.view();
+        let (row, x) = view.caret(at);
+        let target = view.regions().map(|r| r.0).filter(|&y| if down { y > row } else { y < row });
+        let target = if down { target.min() } else { target.max() };
+        match target {
+            Some(y) => self.cursor = view.offset_at(y, x),
+            None => self.cross(down, Some(x)),
+        }
     }
 
     fn horizontal(&mut self, right: bool) {
         let Some(at) = self.cursor else { return };
-        let step = if right { self.text()[at..].chars().next() } else { self.text()[..at].chars().next_back() };
-        match step {
-            Some(c) => self.cursor = Some(if right { at + c.len_utf8() } else { at - c.len_utf8() }),
-            None if right && self.sel + 1 < self.source.chunks.len() => {
-                self.sel += 1;
-                self.cursor = Some(0);
-            }
-            None if !right && self.sel > 0 => {
-                self.sel -= 1;
-                self.cursor = Some(self.text().len());
-            }
-            None => {}
+        let view = self.view();
+        let step = if right { view.after(at).map(|c| c.1) } else { view.before(at).map(|c| c.0) };
+        if let Some(to) = step {
+            self.cursor = Some(to);
+            return;
+        }
+        let Some(index) = view.region(at) else { return };
+        let next = if right { view.nth(index + 1) } else { index.checked_sub(1).and_then(|i| view.nth(i)) };
+        match next {
+            Some((_, r, _)) => self.cursor = Some(if right { r.from } else { r.to }),
+            None => self.cross(right, None),
+        }
+    }
+
+    fn line_edge(&mut self, end: bool) {
+        let Some(at) = self.cursor else { return };
+        let view = self.view();
+        if let Some((_, r, _)) = view.region(at).and_then(|i| view.nth(i)) {
+            self.cursor = Some(if end { r.to } else { r.from });
         }
     }
 
@@ -673,40 +798,154 @@ impl Editor {
         if quit { Outcome::Quit } else { Outcome::Close }
     }
 
-    fn choose(&mut self, index: usize) {
-        let (_, md_text, adoc_text) = INSERTS[index];
-        let text = if self.adoc { adoc_text } else { md_text }.to_string();
-        let cursor = template_cursor(&text);
-        self.checkpoint();
+    /// Adds `text` as its own block, or fills the current one when it is empty.
+    fn insert_block(&mut self, text: String, cursor: usize) {
         if self.text().is_empty() {
             self.source.chunks[self.sel].text = text;
             self.cursor = Some(cursor);
         } else {
             self.new_block(self.sel + 1, text, cursor);
         }
+        self.snap();
+    }
+
+    fn run_command(&mut self, cmd: Cmd) {
+        let at = self.cursor.unwrap_or(self.text().len());
+        match cmd {
+            Cmd::Line(md_prefix, adoc_prefix) => {
+                self.checkpoint();
+                let prefix = if self.adoc { adoc_prefix } else { md_prefix };
+                let (start, end) = self.line_at(at);
+                let line = &self.text()[start..end];
+                let mark = if self.adoc { '=' } else { '#' };
+                let level = line.chars().take_while(|&c| c == mark).count();
+                let old = if level > 0 && line[level..].starts_with(' ') {
+                    level + 1
+                } else {
+                    list_marker(line, self.adoc).map_or(0, |m| m.len)
+                };
+                self.source.chunks[self.sel].text.replace_range(start..start + old, prefix);
+                self.cursor = Some(at.saturating_sub(old).max(start) + prefix.len());
+            }
+            Cmd::Block(md_text, adoc_text) => {
+                self.checkpoint();
+                let text = if self.adoc { adoc_text } else { md_text }.to_string();
+                let cursor = text.find("\n\n").map_or(text.len(), |i| i + 1);
+                self.insert_block(text, cursor);
+            }
+            Cmd::Table => {
+                self.prompt = Prompt::Form(Form { kind: FormKind::Table, fields: [("列数", "3".into()), ("行数", "2".into())], focus: 0, range: (at, at) });
+            }
+            Cmd::Link => self.link_form(at),
+        }
+    }
+
+    /// Opens the link fields, prefilled when the cursor is on a link.
+    fn link_form(&mut self, at: usize) {
+        let view = self.view();
+        let found = view.marks.iter().find(|m| m.url.is_some() && at >= m.open && at <= m.end);
+        let (range, label, url) = match found {
+            Some(m) => ((m.open, m.end), self.text()[m.inner..m.close].to_string(), m.url.clone().unwrap_or_default()),
+            None => ((at, at), String::new(), String::new()),
+        };
+        self.prompt = Prompt::Form(Form { kind: FormKind::Link, fields: [("表示文字", label), ("URL", url)], focus: 0, range });
+    }
+
+    fn submit(&mut self, form: Form) {
+        let [(_, first), (_, second)] = form.fields;
+        self.checkpoint();
+        match form.kind {
+            FormKind::Table => {
+                let number = |s: &str, most: usize| s.trim().parse::<usize>().unwrap_or(1).clamp(1, most);
+                let text = table_template(self.adoc, number(&first, 12), number(&second, 100));
+                self.insert_block(text, 0);
+                // the first header cell
+                self.cursor = self.view().regions().next().map(|(_, r, _)| r.to);
+            }
+            FormKind::Link => {
+                let url = second.trim().replace(' ', "%20");
+                if url.is_empty() {
+                    return;
+                }
+                let label = if first.is_empty() { url.clone() } else { first };
+                let text = if !self.adoc {
+                    format!("[{label}]({url})")
+                } else if url.starts_with('#') {
+                    format!("<<{},{label}>>", &url[1..])
+                } else if url.contains("://") {
+                    format!("{url}[{label}]")
+                } else {
+                    format!("link:{url}[{label}]")
+                };
+                let (from, to) = form.range;
+                if self.cursor.is_none() {
+                    self.cursor = Some(to);
+                }
+                self.replace_range(from, to, &text);
+            }
+        }
+    }
+
+    fn slash_key(&mut self, k: KeyEvent, mut query: String, selected: usize) {
+        let found = matching(&query);
+        let step = |d: usize| if found.is_empty() { 0 } else { (selected + d) % found.len() };
+        // text typed after `/` that turns out not to be a command stays in the document
+        let literal = |e: &mut Self, text: String| {
+            if e.cursor.is_some() {
+                e.checkpoint();
+                e.insert_str(&text);
+            }
+        };
+        let selected = match k.code {
+            KeyCode::Down => step(1),
+            KeyCode::Up => step(found.len().saturating_sub(1)),
+            KeyCode::Enter | KeyCode::Tab => return match found.get(selected) {
+                Some(&i) => self.run_command(COMMANDS[i].2),
+                None => literal(self, format!("/{query}")),
+            },
+            KeyCode::Esc => return literal(self, format!("/{query}")),
+            KeyCode::Char(' ') if found.is_empty() || query.is_empty() => return literal(self, format!("/{query} ")),
+            KeyCode::Char('/') if query.is_empty() => return literal(self, "/".into()),
+            KeyCode::Backspace => {
+                if query.pop().is_none() {
+                    return;
+                }
+                0
+            }
+            KeyCode::Char(c) => {
+                query.push(c);
+                0
+            }
+            _ => selected,
+        };
+        self.prompt = Prompt::Slash { query, selected };
+    }
+
+    fn form_key(&mut self, k: KeyEvent, mut form: Form) {
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => return self.submit(form),
+            KeyCode::Tab | KeyCode::Down | KeyCode::Up | KeyCode::BackTab => form.focus = 1 - form.focus,
+            KeyCode::Backspace => {
+                form.fields[form.focus].1.pop();
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => form.fields[form.focus].1.push(c),
+            _ => {}
+        }
+        self.prompt = Prompt::Form(form);
     }
 
     pub fn key(&mut self, k: KeyEvent) -> Outcome {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         self.follow = true;
-        match self.prompt {
-            Prompt::Insert(i) => {
-                match k.code {
-                    KeyCode::Down | KeyCode::Char('j') => self.prompt = Prompt::Insert((i + 1) % INSERTS.len()),
-                    KeyCode::Up | KeyCode::Char('k') => self.prompt = Prompt::Insert((i + INSERTS.len() - 1) % INSERTS.len()),
-                    KeyCode::Enter => {
-                        self.prompt = Prompt::None;
-                        self.choose(i);
-                    }
-                    KeyCode::Char('/') if self.cursor.is_some() => {
-                        self.prompt = Prompt::None;
-                        self.checkpoint();
-                        self.insert_str("/");
-                    }
-                    KeyCode::Esc | KeyCode::Char('q') => self.prompt = Prompt::None,
-                    _ => {}
-                }
+        match std::mem::take(&mut self.prompt) {
+            Prompt::Slash { query, selected } => {
+                self.slash_key(k, query, selected);
+                return Outcome::Stay;
+            }
+            Prompt::Form(form) => {
+                self.form_key(k, form);
                 return Outcome::Stay;
             }
             Prompt::Unsaved { quit } => {
@@ -714,9 +953,11 @@ impl Editor {
                     KeyCode::Char('s') => self.save(),
                     KeyCode::Char('d') => true,
                     KeyCode::Esc => false,
-                    _ => return Outcome::Stay,
+                    _ => {
+                        self.prompt = Prompt::Unsaved { quit };
+                        return Outcome::Stay;
+                    }
                 };
-                self.prompt = Prompt::None;
                 return match (done, quit) {
                     (false, _) => Outcome::Stay,
                     (true, true) => Outcome::Quit,
@@ -746,6 +987,16 @@ impl Editor {
             self.move_block(k.code == KeyCode::Down);
             return Outcome::Stay;
         }
+        // terminals report Ctrl+/ as Ctrl+_ or Ctrl+7
+        if ctrl && matches!(k.code, KeyCode::Char('/' | '_' | '7')) {
+            self.raw = (self.raw != Some(self.sel)).then_some(self.sel);
+            self.snap();
+            return Outcome::Stay;
+        }
+        if ctrl && k.code == KeyCode::Char('k') && let Some(at) = self.cursor {
+            self.link_form(at);
+            return Outcome::Stay;
+        }
         match self.cursor {
             Some(at) => self.typing_key(k, at, ctrl, alt),
             None => return self.block_key(k),
@@ -769,6 +1020,16 @@ impl Editor {
         self.sel = other;
     }
 
+    fn view_kind(&self, at: usize) -> Option<Kind> {
+        let view = self.view();
+        view.region(at).and_then(|i| view.nth(i)).map(|r| r.2)
+    }
+
+    /// `/` opens commands only where a word begins, so paths and URLs type normally.
+    fn starts_word(&self, at: usize) -> bool {
+        self.text()[..at].chars().next_back().is_none_or(char::is_whitespace) && !matches!(self.view_kind(at), Some(Kind::Code | Kind::Raw))
+    }
+
     fn typing_key(&mut self, k: KeyEvent, at: usize, ctrl: bool, alt: bool) {
         match k.code {
             KeyCode::Esc => self.cursor = None,
@@ -776,10 +1037,10 @@ impl Editor {
                 self.toggle_line(at);
                 self.cursor = Some(at);
             }
-            KeyCode::Char('a') if ctrl => self.cursor = Some(self.line_at(at).0),
-            KeyCode::Char('e') if ctrl => self.cursor = Some(self.line_at(at).1),
-            KeyCode::Home => self.cursor = Some(self.line_at(at).0),
-            KeyCode::End => self.cursor = Some(self.line_at(at).1),
+            KeyCode::Char('a') if ctrl => self.line_edge(false),
+            KeyCode::Char('e') if ctrl => self.line_edge(true),
+            KeyCode::Home => self.line_edge(false),
+            KeyCode::End => self.line_edge(true),
             KeyCode::Up => self.vertical(false),
             KeyCode::Down => self.vertical(true),
             KeyCode::Left => self.horizontal(false),
@@ -793,13 +1054,17 @@ impl Editor {
             KeyCode::Delete => self.delete(),
             KeyCode::Tab => self.tab(false),
             KeyCode::BackTab => self.tab(true),
-            KeyCode::Char('/') if self.text().is_empty() => self.prompt = Prompt::Insert(0),
+            KeyCode::Char('/') if !ctrl && self.starts_word(at) => self.prompt = Prompt::Slash { query: String::new(), selected: 0 },
             KeyCode::Char(c) if !ctrl => {
                 if !self.typing || c == ' ' {
                     self.checkpoint();
                     self.typing = true;
                 }
                 let mut buf = [0; 4];
+                // a bare bar would add a column to the table
+                if c == '|' && self.view_kind(at) == Some(Kind::Table) {
+                    return self.insert_str("\\|");
+                }
                 return self.insert_str(c.encode_utf8(&mut buf));
             }
             _ => {}
@@ -849,7 +1114,7 @@ impl Editor {
                     at += line.len() + 1;
                 }
             }
-            KeyCode::Char('/') => self.prompt = Prompt::Insert(0),
+            KeyCode::Char('/') => self.prompt = Prompt::Slash { query: String::new(), selected: 0 },
             _ => {}
         }
         Outcome::Stay
@@ -869,9 +1134,9 @@ impl Editor {
                 let Some(y) = row.checked_sub(self.area.y).map(usize::from) else { return };
                 let Some(&(block, line)) = self.rows.get(y) else { return };
                 self.follow = true;
+                let x = (col.saturating_sub(self.area.x + 2)) as usize + self.shift;
                 if self.cursor.is_some() && block == self.sel {
-                    let (at, _) = self.locate(block, line, (col.saturating_sub(self.area.x + 2)) as usize);
-                    self.cursor = Some(at);
+                    self.cursor = self.view().offset_at(line, x).or(self.cursor);
                     return;
                 }
                 let box_index = {
@@ -895,26 +1160,12 @@ impl Editor {
                     }
                     return;
                 }
-                self.cursor = Some(self.text().len());
+                let view = self.view();
+                self.cursor = view.offset_at(line.min(view.rows.len() - 1), x).or(Some(self.text().len()));
+                self.snap();
             }
             _ => {}
         }
-    }
-
-    /// Source offset shown at (visual row, column) of a block being edited.
-    fn locate(&self, block: usize, row: usize, x: usize) -> (usize, usize) {
-        let text = &self.source.chunks[block].text;
-        let wrapped = wrap_source(text, self.width);
-        let &(start, end) = &wrapped[row.min(wrapped.len() - 1)];
-        let mut used = 0;
-        let at = text[start..end]
-            .char_indices()
-            .find(|(_, c)| {
-                used += c.width().unwrap_or(0);
-                used > x
-            })
-            .map_or(end, |(i, _)| start + i);
-        (at, row)
     }
 
     pub fn status_line(&self) -> String {
@@ -926,7 +1177,7 @@ impl Editor {
         }
         let mark = if self.dirty() { " ●未保存" } else { "" };
         let keys = if self.cursor.is_some() {
-            "[Esc]ブロック選択 [/]挿入(空行) [Ctrl+s]保存 [Ctrl+z]元に戻す"
+            "[Esc]ブロック選択 [/]コマンド [Ctrl+k]リンク [Ctrl+s]保存 [Ctrl+z]元に戻す"
         } else {
             "[Enter]編集 [o]追加 [/]挿入 [J/K]移動 [d]削除 [Esc]閉じる [?]ヘルプ"
         };
@@ -944,6 +1195,7 @@ impl Editor {
         let mut rows = vec![];
         let mut focus = (0, 0);
         let mut caret = None;
+        let mut shift = 0;
         for i in 0..self.source.chunks.len() {
             let selected = i == self.sel;
             let editing = self.cursor.filter(|_| selected);
@@ -955,14 +1207,46 @@ impl Editor {
             let top = lines.len();
             let back = Style::default().bg(Color::Rgb(40, 44, 58));
             if let Some(at) = editing {
-                let text = &self.source.chunks[i].text;
-                for (row, (start, end)) in wrap_source(text, width).into_iter().enumerate() {
-                    if caret.is_none() && at >= start && at <= end {
-                        caret = Some((lines.len(), text[start..at].width()));
+                let view = self.view();
+                let (row, x) = view.caret(at);
+                // wide tables shift sideways to keep the cursor on screen
+                shift = (x + 1).saturating_sub(width);
+                caret = Some((top + row, x - shift));
+                for (n, r) in view.rows.iter().enumerate() {
+                    let mut spans = vec![bar.clone()];
+                    let mut text = String::new();
+                    let mut current = Style::default();
+                    let mut skip = shift;
+                    for item in &r.items {
+                        let w = item.ch.width().unwrap_or(0);
+                        if skip > 0 {
+                            skip = skip.saturating_sub(w);
+                            continue;
+                        }
+                        let style = r.bg.map_or(item.style, |bg| item.style.bg(bg));
+                        if style != current && !text.is_empty() {
+                            spans.push(Span::styled(std::mem::take(&mut text), current));
+                        }
+                        current = style;
+                        text.push(item.ch);
                     }
-                    let shown = if text.is_empty() { Span::styled("入力するか / でブロックを挿入", crate::doc::dim()) } else { Span::raw(text[start..end].to_string()) };
-                    lines.push(Line::from(vec![bar.clone(), shown]).style(back));
-                    rows.push((i, row));
+                    spans.push(Span::styled(text, current));
+                    if self.text().is_empty() {
+                        spans.push(Span::styled("入力するか / でコマンド", crate::doc::dim()));
+                    }
+                    if let Some(bg) = r.bg {
+                        spans.push(Span::styled(crate::doc::spaces(width.saturating_sub(r.width())), Style::default().bg(bg)));
+                    }
+                    lines.push(Line::from(spans).style(back));
+                    rows.push((i, n));
+                }
+                if view.mermaid {
+                    for l in self.rendered(i) {
+                        let mut spans = vec![bar.clone()];
+                        spans.extend(l.segs.iter().map(|s| Span::styled(s.text.clone(), s.style)));
+                        lines.push(Line::from(spans));
+                        rows.push((i, usize::MAX));
+                    }
                 }
             } else {
                 let source = self.source.chunks[i].text.clone();
@@ -974,10 +1258,13 @@ impl Editor {
                 }
                 for (row, l) in rendered.iter().enumerate() {
                     let mut spans = vec![bar.clone()];
-                    spans.extend(l.segs.iter().map(|s| {
-                        let style = l.bg.map_or(s.style, |bg| s.style.bg(bg));
-                        Span::styled(s.text.clone(), style)
-                    }));
+                    match l.big {
+                        Some((image, part)) => spans.push(image_span(image, part)),
+                        None => spans.extend(l.segs.iter().map(|s| {
+                            let style = l.bg.map_or(s.style, |bg| s.style.bg(bg));
+                            Span::styled(s.text.clone(), style)
+                        })),
+                    }
                     lines.push(Line::from(spans));
                     rows.push((i, row));
                 }
@@ -1000,27 +1287,45 @@ impl Editor {
         }
         self.scroll = self.scroll.min(lines.len().saturating_sub(1));
         self.rows = rows.into_iter().skip(self.scroll).take(height).collect();
+        self.shift = shift;
         let visible: Vec<Line> = lines.into_iter().skip(self.scroll).take(height).collect();
         f.render_widget(Paragraph::new(visible), area);
 
-        if let Prompt::Insert(index) = self.prompt {
-            let items: Vec<Line> = INSERTS
-                .iter()
+        let selected_bg = Style::default().bg(Color::Rgb(70, 90, 140));
+        let popup = |f: &mut Frame, title: &str, items: Vec<Line>, w: u16, at: usize| {
+            let w = w.min(area.width);
+            let h = (items.len() as u16 + 2).min(area.height);
+            let popup = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+            let skip = (at + 1).saturating_sub(h.saturating_sub(2) as usize) as u16;
+            crate::doc::clear_popup(f, popup);
+            f.render_widget(Paragraph::new(items).scroll((skip, 0)).block(Block::default().borders(Borders::ALL).title(title.to_string())), popup);
+        };
+        if let Prompt::Slash { query, selected } = &self.prompt {
+            let mut items: Vec<Line> = matching(query)
+                .into_iter()
                 .enumerate()
-                .map(|(i, (name, ..))| {
-                    let style = if i == index { Style::default().bg(Color::Rgb(70, 90, 140)) } else { Style::default() };
-                    Line::styled(format!(" {name:<20}"), style)
+                .map(|(n, i)| {
+                    let style = if n == *selected { selected_bg } else { Style::default() };
+                    Line::styled(format!(" /{:<9}{}", COMMANDS[i].0, COMMANDS[i].1), style)
                 })
                 .collect();
-            let w = 30.min(area.width);
-            let h = (INSERTS.len() as u16 + 2).min(area.height);
-            let popup = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
-            let skip = (index + 1).saturating_sub(h.saturating_sub(2) as usize) as u16;
-            crate::doc::clear_popup(f, popup);
-            f.render_widget(
-                Paragraph::new(items).scroll((skip, 0)).block(Block::default().borders(Borders::ALL).title(" 挿入 ")),
-                popup,
-            );
+            if items.is_empty() {
+                items.push(Line::styled(" 該当なし (Enter で文字として入力)", crate::doc::dim()));
+            }
+            popup(f, &format!(" /{query} "), items, 40, *selected);
+        } else if let Prompt::Form(form) = &self.prompt {
+            let items: Vec<Line> = form
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(n, (label, value))| {
+                    let style = if n == form.focus { selected_bg } else { Style::default() };
+                    let cursor = if n == form.focus { "▏" } else { "" };
+                    Line::styled(format!(" {label}: {value}{cursor}"), style)
+                })
+                .collect();
+            let title = if form.kind == FormKind::Table { " 表 (Tab で切替 / Enter) " } else { " リンク (Tab で切替 / Enter) " };
+            popup(f, title, items, 60, form.focus);
         } else if let Some((y, x)) = caret
             && y >= self.scroll
             && y - self.scroll < height
@@ -1029,27 +1334,6 @@ impl Editor {
             f.set_cursor_position((area.x + 2 + x as u16, area.y + (y - self.scroll) as u16));
         }
     }
-}
-
-/// Byte ranges of the screen rows a block's source occupies.
-fn wrap_source(text: &str, width: usize) -> Vec<(usize, usize)> {
-    let mut out = vec![];
-    let mut base = 0;
-    for line in text.split('\n') {
-        let (mut start, mut used) = (0, 0);
-        for (i, c) in line.char_indices() {
-            let w = c.width().unwrap_or(0);
-            if used + w > width {
-                out.push((base + start, base + i));
-                start = i;
-                used = 0;
-            }
-            used += w;
-        }
-        out.push((base + start, base + line.len()));
-        base += line.len() + 1;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1133,13 +1417,53 @@ mod tests {
     #[test]
     fn code_keeps_newlines_and_slash_inserts_templates() {
         let mut e = editing("code.md", "x\n");
-        type_text(&mut e, "\n/");
-        for _ in 0..7 {
-            press(&mut e, KeyCode::Down);
-        }
-        press(&mut e, KeyCode::Enter);
+        type_text(&mut e, "\n/code\n");
         type_text(&mut e, "a\n\nb");
         assert_eq!(e.source.serialize(), "x\n\n```\na\n\nb\n```\n");
+    }
+
+    #[test]
+    fn editing_hidden_markup_keeps_it_balanced() {
+        let mut e = editing("bold.md", "a **bc** d\n");
+        e.cursor = Some(5);
+        press(&mut e, KeyCode::Enter);
+        assert_eq!(e.source.serialize(), "a **b**\n\n**c** d\n");
+        let mut e = editing("erase.md", "a **b**\n");
+        press(&mut e, KeyCode::Backspace);
+        assert_eq!(e.source.serialize(), "a \n");
+        let mut e = editing("head.md", "## t\n");
+        press(&mut e, KeyCode::Home);
+        press(&mut e, KeyCode::Backspace);
+        assert_eq!(e.source.serialize(), "t\n");
+        let mut e = editing("fence.md", "```\nx\n```\n");
+        press(&mut e, KeyCode::Home);
+        press(&mut e, KeyCode::Backspace);
+        assert_eq!(e.source.serialize(), "```\nx\n```\n");
+    }
+
+    #[test]
+    fn slash_commands_build_headings_links_and_tables() {
+        let mut e = editing("slash.md", "- t\n");
+        type_text(&mut e, " /h2\n");
+        assert_eq!(e.source.serialize(), "## t \n");
+        type_text(&mut e, "/link\nx");
+        press(&mut e, KeyCode::Tab);
+        type_text(&mut e, "a.md\n a/b");
+        assert_eq!(e.source.serialize(), "## t [x](a.md) a/b\n");
+        for (name, want) in [("t.md", "| 列1 | 列2 |\n|---|---|\n| v |  |\n"), ("t.adoc", "[%header]\n|===\n|列1 |列2\n\n| v|\n|===\n")] {
+            let mut e = editing(name, "");
+            type_text(&mut e, "/table\n");
+            press(&mut e, KeyCode::Backspace);
+            type_text(&mut e, "2");
+            press(&mut e, KeyCode::Tab);
+            press(&mut e, KeyCode::Backspace);
+            type_text(&mut e, "1\n");
+            for _ in 0..2 {
+                press(&mut e, KeyCode::Tab);
+            }
+            type_text(&mut e, "v");
+            assert_eq!(e.source.serialize(), want);
+        }
     }
 
     #[test]

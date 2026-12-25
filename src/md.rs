@@ -66,7 +66,8 @@ impl B {
             None => (self.base_prefix(), self.base_prefix()),
         };
         let segs = std::mem::take(&mut self.segs);
-        self.blocks.push(Block { prefix, cont, segs, kind: Kind::Wrap, bg: None, anchor: None });
+        let kind = self.heading.map_or(Kind::Wrap, |l| Kind::Heading(l as u8));
+        self.blocks.push(Block { prefix, cont, segs, kind, bg: None, anchor: None });
     }
 
     fn gap(&mut self) {

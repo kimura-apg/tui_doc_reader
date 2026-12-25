@@ -264,7 +264,7 @@ pub fn table_lines(t: &Table, prefix: &str, width: usize, bi: usize, out: &mut V
             segs.push(Seg::new(spaces(pad - left + 1), paint(dim())));
             j += cell.colspan;
         }
-        out.push(DLine { segs, bg: None, block: bi });
+        out.push(DLine { big: None, segs, bg: None, block: bi });
     }
 }
 

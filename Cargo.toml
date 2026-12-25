@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/kimura-apg/tui_doc_reader"
 
 [dependencies]
+ab_glyph = "0.2.33"
 open = "5.4.5"
 pulldown-cmark = "0.13.6"
 ratatui = "0.30.2"

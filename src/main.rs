@@ -6,9 +6,11 @@ mod config;
 mod doc;
 mod editor;
 mod explorer;
+mod heading;
 mod md;
 mod mermaid;
 mod palette;
+mod rich;
 mod table;
 
 use doc::{DLine, Doc, Kind, layout, normalize_anchor};
@@ -878,7 +880,10 @@ impl App {
                     Span::raw(" "),
                 ];
                 let cur = (self.visual.is_some() && i == self.cursor).then_some(self.col);
-                spans.extend(skip_columns(spans_for(l, sel, cur, Color::Rgb(70, 76, 110)), self.shift(l)));
+                match l.big {
+                    Some((image, row)) => spans.push(doc::image_span(image, row)),
+                    None => spans.extend(skip_columns(spans_for(l, sel, cur, Color::Rgb(70, 76, 110)), self.shift(l))),
+                }
                 if let Some(bg) = l.bg {
                     let used: usize = l.segs.iter().map(|s| s.text.width()).sum();
                     let pad = view.saturating_sub(used.saturating_sub(self.shift(l)));
@@ -1012,7 +1017,12 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
             term.clear()?;
             last = Some(sig);
         }
+        // layout happens while drawing, so images it created are sent and the frame redrawn once
         term.draw(|f| app.draw(f))?;
+        if heading::flush(&mut std::io::stdout())? {
+            term.clear()?;
+            term.draw(|f| app.draw(f))?;
+        }
         match event::read()? {
             Event::Key(k) => app.key(k),
             Event::Mouse(m) => app.mouse(m.kind, m.column, m.row),
@@ -1071,11 +1081,17 @@ fn main() -> std::io::Result<()> {
         }
     };
     let (config, warning) = config::load();
+    let images = config.images;
+    let font = config.heading_font.clone();
     app.apply(config);
     app.status = warning.unwrap_or_default();
     let mut term = ratatui::init();
+    if images && let Some(message) = heading::init(font.as_deref()) {
+        app.status = message;
+    }
     execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let res = run(&mut term, app);
+    heading::cleanup(&mut std::io::stdout())?;
     execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::restore();
     res
@@ -1128,7 +1144,9 @@ const HELP: &[&str] = &[
     "Esc              入力終了 → もう一度で閲覧へ",
     "Enter            新しいブロック / リストや表の行を継続",
     "Alt+Enter        ブロック内で改行",
-    "/                挿入メニュー (空の行)",
+    "/                コマンド (/h1 /table /link など)",
+    "Ctrl+k           リンクの挿入・編集",
+    "Ctrl+/           ソース表示の切り替え",
     "Tab / Shift+Tab  次 / 前のセル、リストの字下げ",
     "Ctrl+t / Space   チェックの切り替え (入力中 / 選択中)",
     "Alt+↑↓ / J K     ブロックを移動",

@@ -117,14 +117,16 @@ Most terminals send the same input for `Ctrl+i` and `Tab`, so going forward work
 
 ## Edit mode
 
-Press `i` to edit the block under the cursor. The document stays rendered; only the block you are typing in shows its Markdown or AsciiDoc source.
+Press `i` to edit the block under the cursor. The block you type in keeps its rendered look: markup such as `#`, `**`, link URLs, code fences and table bars is hidden, and typing it (for example `## ` or `**bold**`) formats in place. Files are still saved as plain Markdown or AsciiDoc. AsciiDoc tables with cell specifiers are edited as source, and Mermaid shows its source with a preview below.
 
 | Key | Action |
 |---|---|
 | `Esc` | Stop typing and select blocks; press again to return to viewing |
 | `Enter` | New block. Continues lists, quotes and Markdown table rows (on an empty item or row, leaves them) |
 | `Alt+Enter` | Line break inside the block |
-| `/` on an empty block | Insert menu: headings, lists, checklist, quote, code, table, rule, Mermaid (`//` types a slash) |
+| `/` at the start of a word | Commands: `/h1` `/h2` `/h3` `/text` `/bullet` `/number` `/todo` `/quote` `/table` `/link` `/code` `/divider` `/mermaid` `/note` (`//` types a slash) |
+| `Ctrl+k` | Insert a link, or edit the one under the cursor |
+| `Ctrl+/` | Show / hide the source of the block |
 | `Tab` / `Shift+Tab` | Next / previous table cell, or indent / outdent a list item |
 | `Ctrl+t` (typing), `Space` (selecting), click on a box | Toggle a checkbox |
 | `Alt+↑` / `Alt+↓`, `J` / `K` | Move the block |
@@ -162,7 +164,11 @@ The config file is `~/.config/tdr/config.toml` (`$XDG_CONFIG_HOME/tdr/config.tom
 ```toml
 wrap = true   # false starts in horizontal scroll mode
 tree = false  # true also shows the tree when opening a file
+images = true # false keeps headings at the normal size
+# heading_font = "/path/to/font.otf"
 ```
+
+In Ghostty and kitty (outside tmux), heading levels 1 to 3 are drawn larger, as images. Other terminals, headings containing links or characters missing from the font, and the line being edited use normal text. The font is Hiragino on macOS and whatever `fc-match` returns for a bold Japanese sans elsewhere; over SSH it is looked up on the remote machine.
 
 ## Supported syntax
 

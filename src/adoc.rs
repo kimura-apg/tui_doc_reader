@@ -271,6 +271,7 @@ impl Parser {
         self.headings.push(Heading { level, anchor: anchor.clone(), title: shown });
         let mut b = plain_block("", "", segs);
         b.anchor = Some(anchor);
+        b.kind = Kind::Heading(level as u8);
         out.push(b);
         if level <= 2 {
             out.push(Block { kind: Kind::Rule(if level == 1 { '═' } else { '─' }), ..Block::blank("") });
