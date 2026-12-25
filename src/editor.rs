@@ -155,6 +155,41 @@ impl Source {
     }
 }
 
+/// Renumbers ordered items around `row`, counting each nesting level on its own.
+fn renumber(lines: &mut [String], row: usize) {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let is_item = |l: &str| list_marker(l, false).is_some();
+    let first = lines[..row].iter().rposition(|l| !is_item(l)).map_or(0, |i| i + 1);
+    // (indent, next number)
+    let mut levels: Vec<(usize, u64)> = vec![];
+    for line in lines[first..].iter_mut().take_while(|l| is_item(l)) {
+        let indent = line.len() - line.trim_start().len();
+        while levels.last().is_some_and(|l| l.0 > indent) {
+            levels.pop();
+        }
+        let body = &line[indent..];
+        let n = digits(body);
+        if n == 0 {
+            if levels.last().is_some_and(|l| l.0 == indent) {
+                levels.pop();
+            }
+            continue;
+        }
+        let number = match levels.last_mut().filter(|l| l.0 == indent) {
+            Some(level) => {
+                level.1 += 1;
+                level.1 - 1
+            }
+            None => {
+                let start = if levels.is_empty() { body[..n].parse().unwrap_or(1) } else { 1 };
+                levels.push((indent, start + 1));
+                start
+            }
+        };
+        *line = format!("{}{number}{}", &line[..indent], &body[n..]);
+    }
+}
+
 /// Writes via a sibling temp file so a failed write cannot truncate the document.
 fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -414,6 +449,81 @@ impl Editor {
         above + self.view().caret(self.cursor).0
     }
 
+    /// Replaces the whole buffer as one undoable change.
+    pub fn set_text(&mut self, text: &str) {
+        self.checkpoint();
+        self.source = Source::parse(text, self.adoc);
+        self.sel = self.sel.min(self.source.chunks.len() - 1);
+        self.cursor = 0;
+    }
+
+    pub fn undo(&mut self, back: bool) {
+        self.time_travel(back);
+        self.sel = self.sel.min(self.source.chunks.len() - 1);
+    }
+
+    /// Puts the cursor on line `line` of the file, at the end or after any list marker.
+    pub fn goto_source(&mut self, line: usize, end: bool) -> bool {
+        let mut top = self.source.lead.len();
+        for (i, chunk) in self.source.chunks.iter().enumerate() {
+            let len = chunk.text.split('\n').count();
+            if line >= top && line < top + len {
+                self.sel = i;
+                let start: usize = chunk.text.split('\n').take(line - top).map(|l| l.len() + 1).sum();
+                let text = chunk.text.split('\n').nth(line - top).unwrap_or("");
+                let marker = list_marker(text, self.adoc).map_or_else(
+                    || {
+                        let hashes = text.len() - text.trim_start_matches(['#', '=']).len();
+                        if hashes > 0 && text[hashes..].starts_with(' ') { hashes + 1 } else { 0 }
+                    },
+                    |m| m.len,
+                );
+                self.cursor = start + if end { text.len() } else { marker.min(text.len()) };
+                self.snap();
+                self.follow = true;
+                return true;
+            }
+            top += len + chunk.gap.len();
+        }
+        false
+    }
+
+    /// Zero-based file line holding the cursor.
+    pub fn source_line(&self) -> usize {
+        let above: usize = self.source.chunks[..self.sel].iter().map(|c| c.text.split('\n').count() + c.gap.len()).sum();
+        self.source.lead.len() + above + self.text()[..self.cursor].matches('\n').count()
+    }
+
+    /// Presses Enter at the cursor: the next list item, table row or block.
+    pub fn open_below(&mut self) {
+        self.enter();
+    }
+
+    pub fn open_above(&mut self) {
+        let (start, end) = self.line_at(self.cursor);
+        let line = self.text()[start..end].to_string();
+        self.checkpoint();
+        if let Some(marker) = list_marker(&line, self.adoc) {
+            let indent = line.len() - line.trim_start().len();
+            let next = if line[indent..].starts_with(|c: char| c.is_ascii_digit()) { &line[..marker.len] } else { &marker.next };
+            let prefix = next.replace("[x]", "[ ]");
+            self.source.chunks[self.sel].text.insert_str(start, &format!("{prefix}\n"));
+            self.cursor = start + prefix.len();
+        } else if start == 0 {
+            self.new_block(self.sel, String::new(), 0);
+        } else {
+            self.source.chunks[self.sel].text.insert_str(start, "\n");
+            self.cursor = start;
+        }
+    }
+
+    /// Empties the cursor line, keeping its list or heading marker.
+    pub fn clear_line(&mut self) {
+        let (_, end) = self.line_at(self.cursor);
+        self.checkpoint();
+        self.source.chunks[self.sel].text.replace_range(self.cursor..end, "");
+    }
+
     pub fn idle(&self) -> bool {
         self.prompt == Prompt::None
     }
@@ -572,6 +682,10 @@ impl Editor {
         }
         if let Some(m) = list_marker(&line, self.adoc).filter(|m| at - start >= m.len) {
             if line.len() == m.len {
+                let nested = indent > 0 || self.adoc && (line.starts_with("**") || line.starts_with(".."));
+                if nested {
+                    return self.nest(at, false);
+                }
                 let cut = start.saturating_sub(1);
                 let rest = self.text()[end..].trim_start_matches('\n').to_string();
                 self.source.chunks[self.sel].text.truncate(cut);
@@ -706,26 +820,13 @@ impl Editor {
             return;
         }
         let (start, end) = self.line_at(at);
-        let line = self.text()[start..end].to_string();
-        let marker = list_marker(&line, self.adoc).filter(|m| !m.next.trim_start().starts_with('>'));
-        self.checkpoint();
-        let Some(marker) = marker else {
-            return self.insert_str("    ");
-        };
-        let s = line.trim_start();
-        // asciidoc nests by repeating the marker, markdown by indenting
-        let (pos, add) = if self.adoc && !s.starts_with('-') {
-            (line.len() - s.len(), s[..1].to_string())
-        } else {
-            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-            (0, " ".repeat(if digits > 0 { digits + 2 } else { 2 }))
-        };
+        let line = &self.text()[start..end];
+        if list_marker(line, self.adoc).is_some_and(|m| !m.next.trim_start().starts_with('>')) {
+            return self.nest(at, !back);
+        }
         if !back {
-            self.source.chunks[self.sel].text.insert_str(start + pos, &add);
-            self.cursor = at + add.len();
-        } else if line[pos..].starts_with(&add) && (pos == 0 && line.starts_with(&add) || marker.next.trim_start().find(' ') > Some(1)) {
-            self.source.chunks[self.sel].text.replace_range(start + pos..start + pos + add.len(), "");
-            self.cursor = at.saturating_sub(add.len()).max(start);
+            self.checkpoint();
+            self.insert_str("    ");
         }
     }
 
@@ -1048,6 +1149,121 @@ impl Editor {
         self.text()[..at].chars().next_back().is_none_or(char::is_whitespace) && !matches!(self.view_kind(at), Some(Kind::Code | Kind::Raw))
     }
 
+    /// Turns a marker typed at the start of a line into its block, as Space is pressed.
+    fn shortcut(&mut self, at: usize) -> bool {
+        let (start, end) = self.line_at(at);
+        if self.in_fence(start) || is_table(self.text()) {
+            return false;
+        }
+        let typed = &self.text()[start..at];
+        let indent = typed.len() - typed.trim_start_matches(' ').len();
+        // Japanese input methods type these as full-width characters
+        let half: String = typed[indent..]
+            .chars()
+            .map(|c| match c {
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                '”' | '“' => '"',
+                'ー' => '-',
+                '「' => '[',
+                '」' => ']',
+                '。' => '.',
+                c => c,
+            })
+            .collect();
+        let hashes = !half.is_empty() && half.len() <= 6 && half.chars().all(|c| c == '#');
+        let digits = half.strip_suffix('.').is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()));
+        let marker = match half.as_str() {
+            _ if hashes => Some(format!("{} ", if self.adoc { "=".repeat(half.len()) } else { half.clone() })),
+            "-" | "*" | "+" => Some(if self.adoc { "* ".into() } else { format!("{half} ") }),
+            _ if digits => Some(if self.adoc { ". ".into() } else { format!("{half} ") }),
+            "[]" | "[ ]" => Some(if self.adoc { "* [ ] ".into() } else { "- [ ] ".into() }),
+            "\"" | ">" if !self.adoc => Some("> ".into()),
+            _ => None,
+        };
+        if let Some(marker) = marker {
+            self.checkpoint();
+            self.replace_range(start + indent, at, &marker);
+            return true;
+        }
+        let name = match half.as_str() {
+            "\"" => "quote",
+            "```" => "code",
+            "---" => "divider",
+            _ => return false,
+        };
+        // only a line with nothing after the marker becomes a block of its own
+        if at != end || indent > 0 || end != self.text().len() {
+            return false;
+        }
+        let Some(&(_, _, command)) = COMMANDS.iter().find(|c| c.0 == name) else { return false };
+        self.checkpoint();
+        self.source.chunks[self.sel].text.truncate(start.saturating_sub(1));
+        self.cursor = self.text().len();
+        self.run_command(command);
+        if name == "divider" {
+            self.new_block(self.sel + 1, String::new(), 0);
+        }
+        true
+    }
+
+    /// Moves a list item and everything nested under it one level, then renumbers.
+    fn nest(&mut self, at: usize, deeper: bool) {
+        let (start, _) = self.line_at(at);
+        let lines: Vec<String> = self.text().split('\n').map(str::to_string).collect();
+        let row = self.text()[..start].matches('\n').count();
+        let Some(marker) = list_marker(&lines[row], self.adoc) else { return };
+        let level = |l: &str| {
+            let indent = l.len() - l.trim_start().len();
+            match l.trim_start().chars().next() {
+                Some(c @ ('*' | '.')) if self.adoc => l.trim_start().chars().take_while(|&x| x == c).count(),
+                _ => indent,
+            }
+        };
+        let here = level(&lines[row]);
+        let under = lines[row + 1..].iter().take_while(|l| list_marker(l, self.adoc).is_some() && level(l) > here).count();
+        let mut changed = lines.clone();
+        if self.adoc {
+            let c = lines[row].trim_start().chars().next().unwrap_or('*');
+            let above = lines[..row].iter().rev().find(|l| list_marker(l, true).is_some());
+            if !matches!(c, '*' | '.') || deeper && above.is_none_or(|l| level(l) < here) || !deeper && here == 1 {
+                return;
+            }
+            for line in &mut changed[row..=row + under] {
+                let pos = line.len() - line.trim_start().len();
+                if deeper {
+                    line.insert(pos, c);
+                } else {
+                    line.remove(pos);
+                }
+            }
+        } else {
+            let mut above = lines[..row].iter().rev().filter(|l| list_marker(l, false).is_some());
+            let new = if deeper {
+                // under the previous sibling, at the column where its text starts
+                let Some(sibling) = above.find(|l| level(l) <= here).filter(|l| level(l) == here) else { return };
+                let bullet = sibling.trim_start().find(' ').map_or(2, |i| i + 1);
+                here + bullet
+            } else {
+                if here == 0 {
+                    return;
+                }
+                above.find(|l| level(l) < here).map_or(0, |l| level(l))
+            };
+            for line in &mut changed[row..=row + under] {
+                let indent = level(line);
+                *line = format!("{}{}", " ".repeat((indent + new).saturating_sub(here)), line.trim_start());
+            }
+            renumber(&mut changed, row);
+        }
+        let column = at - start;
+        let from_end = lines[row].len() - column.min(lines[row].len());
+        self.checkpoint();
+        let line_start: usize = changed[..row].iter().map(|l| l.len() + 1).sum();
+        let new_len = changed[row].len();
+        self.source.chunks[self.sel].text = changed.join("\n");
+        self.cursor = line_start + new_len.saturating_sub(from_end).max(marker.len.min(new_len));
+    }
+
     fn typing_key(&mut self, k: KeyEvent, at: usize, ctrl: bool, alt: bool) {
         match k.code {
             KeyCode::Char('t') if ctrl => {
@@ -1072,6 +1288,7 @@ impl Editor {
             KeyCode::Tab => self.tab(false),
             KeyCode::BackTab => self.tab(true),
             KeyCode::Char('/') if !ctrl && self.starts_word(at) => self.prompt = Prompt::Slash { query: String::new(), selected: 0 },
+            KeyCode::Char(' ' | '\u{3000}') if !ctrl && self.shortcut(at) => {}
             KeyCode::Char(c) if !ctrl => {
                 if !self.typing || c == ' ' {
                     self.checkpoint();
@@ -1247,7 +1464,10 @@ impl Editor {
                         text.push(item.ch);
                     }
                     spans.push(Span::styled(text, current));
-                    if self.text().is_empty() {
+                    let empty_heading = r.heading.filter(|_| r.regions.iter().all(|g| g.from == g.to));
+                    if let Some((level, _)) = empty_heading {
+                        spans.push(Span::styled(format!("見出し {level}"), crate::doc::dim()));
+                    } else if self.text().is_empty() {
                         spans.push(Span::styled("入力するか / でコマンド", crate::doc::dim()));
                     }
                     if let Some(bg) = r.bg {
@@ -1569,6 +1789,40 @@ mod tests {
         e.select_line(last, 40);
         assert_eq!((e.sel, e.cursor, e.view_line()), (2, 3, last));
         assert!(matches!(e.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), Outcome::Leave));
+    }
+
+    #[test]
+    fn tab_nests_items_with_their_children_and_renumbers() {
+        let mut e = editing("nest.md", "1. a\n2. b\n   - c\n3. d\n");
+        e.cursor = e.text().find('b').unwrap() + 1;
+        press(&mut e, KeyCode::Tab);
+        assert_eq!(e.text(), "1. a\n   1. b\n      - c\n2. d");
+        press(&mut e, KeyCode::BackTab);
+        assert_eq!(e.text(), "1. a\n2. b\n   - c\n3. d");
+        e.cursor = 4;
+        press(&mut e, KeyCode::Tab);
+        assert_eq!(e.text(), "1. a\n2. b\n   - c\n3. d", "the first item cannot nest");
+    }
+
+    #[test]
+    fn space_turns_typed_markers_into_blocks() {
+        for (name, typed, want) in [
+            ("h.md", "## ", "## "),
+            ("f.md", "\u{ff03}\u{ff03}\u{3000}", "## "),
+            ("a.adoc", "## ", "== "),
+            ("t.md", "[] ", "- [ ] "),
+            ("q.md", "\" ", "> "),
+        ] {
+            let mut e = editing(name, "");
+            type_text(&mut e, typed);
+            assert_eq!(e.text(), want, "{name}");
+        }
+        let mut e = editing("c.md", "");
+        type_text(&mut e, "``` x");
+        assert_eq!(e.text(), "```\nx\n```");
+        let mut e = editing("d.md", "");
+        type_text(&mut e, "--- y");
+        assert_eq!(e.source.serialize(), "---\n\ny\n");
     }
 
     #[test]

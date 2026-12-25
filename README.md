@@ -128,13 +128,40 @@ The viewer is NORMAL mode. Press `i` to switch to INSERT at the current line and
 | `/` at the start of a word | Insert: `/h1` `/h2` `/h3` `/text` `/bullet` `/number` `/todo` `/quote` `/table` `/link` `/code` `/divider` `/mermaid` `/note` (`//` types a slash) |
 | `Ctrl+k` | Insert a link, or edit the one under the cursor |
 | `Ctrl+/` | Show / hide the source of the block |
-| `Tab` / `Shift+Tab` | Next / previous table cell, or indent / outdent a list item |
+| `Tab` / `Shift+Tab` | Next / previous table cell, or nest / un-nest a list item with its children |
+| `Space` after a marker | `##`, `-`, `1.`, `[]`, `"`, ```` ``` ````, `---` at the start of a line become that block (full-width forms too) |
 | `Ctrl+t`, click on a box | Toggle a checkbox |
 | `Alt+↑` / `Alt+↓` | Move the block |
 | `Ctrl+s` | Save (also works in NORMAL) |
 | `Ctrl+z` / `Ctrl+y` | Undo / redo |
 
 Nothing is written until you save. NORMAL shows unsaved text, and quitting or opening another file is refused until you save or discard it. If the file changed on disk since it was opened, saving needs a second try. Blocks you do not edit are written back unchanged.
+
+## Editing in NORMAL
+
+These nvim keys change the unsaved buffer; `:w` writes it. A "line" is a line of the file, so a wrapped paragraph is deleted as a whole. Rows without a line of their own, such as table borders and diagrams, are left alone.
+
+| Key | Action |
+|---|---|
+| `dd` / `yy` | Delete / copy the line (also copied to the clipboard) |
+| `p` / `P` | Paste below / above |
+| `V` then `d` / `y` | Delete / copy the selected lines |
+| `o` / `O` | Add a list item, table row or block below / above and enter INSERT |
+| `A` / `I` / `cc` | INSERT at the end / start of the line, or rewrite it |
+| `u` / `Ctrl+r` | Undo / redo |
+| `3dd`, `5j`, `12G` | Repeat count, or jump to a line |
+
+## Editing the file tree
+
+With the tree focused (`H`), names are edited like text. Changes are only marked until you press `Space` and confirm with `y`. Nothing is overwritten, and deleted files go to `~/.local/share/tdr/trash`. Links in other documents are not updated.
+
+| Key | Action |
+|---|---|
+| `i` / `a` | Rename (`Esc` or `Enter` finishes) |
+| `o` | Add a file, or a folder with a trailing `/` |
+| `dd` | Mark for deletion |
+| `u` | Undo the last pending change |
+| `Space` | Review and apply |
 
 ## Commands
 

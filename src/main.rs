@@ -7,6 +7,7 @@ mod doc;
 mod editor;
 mod explorer;
 mod heading;
+mod locate;
 mod md;
 mod mermaid;
 mod palette;
@@ -69,6 +70,14 @@ struct App {
     menu_area: Rect,
     tree: Option<Tree>,
     tree_focus: bool,
+    /// the tree edits awaiting y/n
+    confirm: Option<Vec<String>>,
+    pending_d: bool,
+    /// NORMAL operator awaiting its second key, and the typed repeat count
+    operator: Option<char>,
+    count: usize,
+    /// lines taken by `yy` / `dd`
+    register: Vec<String>,
     tree_w: u16,
     gutter: usize,
     col: usize,
@@ -151,6 +160,11 @@ impl App {
             menu: None,
             menu_area: Rect::default(),
             tree_focus: is_dir,
+            confirm: None,
+            pending_d: false,
+            operator: None,
+            count: 0,
+            register: vec![],
             tree,
             tree_w: 0,
             gutter: 0,
@@ -214,23 +228,57 @@ impl App {
         self.editor.as_ref().is_some_and(Editor::dirty)
     }
 
-    fn edit(&mut self) {
+    /// Makes sure the buffer belongs to the shown file and is current.
+    fn open_buffer(&mut self) -> bool {
         if self.path.is_dir() {
-            return;
+            return false;
         }
         let reusable = self.editor.as_ref().is_some_and(|e| e.path == self.path && (e.dirty() || !e.stale()));
         if !reusable {
             match Editor::open(&self.path) {
                 Ok(e) => self.editor = Some(e),
-                Err(e) => return self.status = e,
+                Err(e) => {
+                    self.status = e;
+                    return false;
+                }
             }
         }
+        true
+    }
+
+    /// File line behind each rendered line.
+    fn source_map(&self, text: &str) -> Vec<Option<usize>> {
+        let rows: Vec<String> = self
+            .lines
+            .iter()
+            .map(|l| match self.doc.blocks.get(l.block).map(|b| &b.kind) {
+                // diagrams do not show their source text line for line
+                Some(Kind::Fixed) => String::new(),
+                _ => l.segs.iter().map(|s| s.text.as_str()).collect(),
+            })
+            .collect();
+        locate::source_lines(&rows, &text.split('\n').collect::<Vec<_>>())
+    }
+
+    fn edit(&mut self) {
+        self.edit_at(None, true);
+    }
+
+    fn edit_at(&mut self, source: Option<usize>, end: bool) {
+        if !self.open_buffer() {
+            return;
+        }
+        let Some(text) = self.editor.as_ref().map(|e| e.source.serialize()) else { return };
+        let source = source.or_else(|| self.source_map(&text).get(self.cursor).copied().flatten());
         let Some(editor) = &mut self.editor else { return };
         editor.numbers = self.insert_numbers;
         editor.total = self.lines.len();
         editor.scroll = self.scroll;
         editor.status.clear();
         editor.select_line(self.cursor, self.width.max(10));
+        if let Some(line) = source {
+            editor.goto_source(line, end);
+        }
         self.visual = None;
         self.insert = true;
     }
@@ -240,9 +288,171 @@ impl App {
         let Some(editor) = self.editor.as_mut().filter(|_| self.insert) else { return };
         self.insert = false;
         self.status = std::mem::take(&mut editor.status);
-        let (line, scroll) = (editor.view_line(), editor.scroll);
-        let doc = parse(&self.path, &editor.source.serialize());
-        self.install(self.path.clone(), doc, line, scroll);
+        let (line, scroll, at) = (editor.view_line(), editor.scroll, editor.source_line());
+        let text = editor.source.serialize();
+        self.install(self.path.clone(), parse(&self.path, &text), line, scroll);
+        if let Some(row) = self.source_map(&text).iter().position(|&s| s == Some(at)) {
+            self.cursor = row;
+            self.clamp();
+        }
+    }
+
+    /// Redraws the buffer after a NORMAL edit, staying near file line `at`.
+    fn refresh(&mut self, at: usize) {
+        let Some(text) = self.editor.as_ref().map(|e| e.source.serialize()) else { return };
+        let (cursor, scroll) = (self.cursor, self.scroll);
+        self.install(self.path.clone(), parse(&self.path, &text), cursor, scroll);
+        let map = self.source_map(&text);
+        let row = map.iter().position(|&s| s.is_some_and(|s| s >= at)).or_else(|| map.iter().rposition(Option::is_some));
+        if let Some(row) = row {
+            self.cursor = row;
+            self.clamp();
+        }
+    }
+
+    /// File lines from `count` lines at the cursor, or from the visual selection.
+    fn target(&mut self, count: usize) -> Option<(String, usize, usize)> {
+        if !self.open_buffer() {
+            return None;
+        }
+        let text = self.editor.as_ref()?.source.serialize();
+        let map = self.source_map(&text);
+        let found = match self.visual.take() {
+            Some((_, anchor, _)) => {
+                let (lo, hi) = (anchor.min(self.cursor), anchor.max(self.cursor));
+                let lines = map.get(lo..=hi)?.iter().flatten();
+                lines.clone().min().zip(lines.max()).map(|(&a, &b)| (a, b + 1))
+            }
+            None => map.get(self.cursor).copied().flatten().map(|a| (a, a + count.max(1))),
+        };
+        let Some((from, to)) = found else {
+            self.status = "この行は元の文書と対応しないため操作できません (i で編集)".into();
+            return None;
+        };
+        let to = to.min(text.lines().count());
+        Some((text, from, to))
+    }
+
+    fn take_lines(&mut self, count: usize, delete: bool) {
+        let Some((text, from, to)) = self.target(count) else { return };
+        let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+        self.register = lines[from..to].iter().map(|l| l.trim_end_matches(['\r', '\n']).to_string()).collect();
+        let copied = copy(&self.register.join("\n"));
+        if delete {
+            lines.drain(from..to);
+            if let Some(e) = &mut self.editor {
+                e.set_text(&lines.concat());
+            }
+            self.refresh(from);
+            self.status = format!("{}行削除しました (u で元に戻す)", to - from);
+        } else {
+            let note = if copied { "" } else { " (クリップボードは使えません)" };
+            self.status = format!("{}行コピーしました{note}", to - from);
+        }
+    }
+
+    fn put(&mut self, below: bool, count: usize) {
+        if self.register.is_empty() || !self.open_buffer() {
+            return;
+        }
+        let Some(text) = self.editor.as_ref().map(|e| e.source.serialize()) else { return };
+        let map = self.source_map(&text);
+        // blank and drawn rows have no line of their own, so paste after what is above them
+        let at = match map.get(self.cursor).copied().flatten() {
+            Some(line) => line + usize::from(below),
+            None => map.iter().take(self.cursor).rev().flatten().next().map_or(0, |&l| l + 1),
+        };
+        let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+        if let Some(last) = lines.last_mut().filter(|l| !l.ends_with('\n')) {
+            last.push('\n');
+        }
+        let at = at.min(lines.len());
+        let block: Vec<String> = std::iter::repeat_n(&self.register, count.max(1)).flatten().map(|l| format!("{l}\n")).collect();
+        lines.splice(at..at, block);
+        if let Some(e) = &mut self.editor {
+            e.set_text(&lines.concat());
+        }
+        self.refresh(at);
+    }
+
+    fn undo(&mut self, back: bool) {
+        if !self.open_buffer() {
+            return;
+        }
+        let at = self.cursor_source();
+        let Some(e) = &mut self.editor else { return };
+        let before = e.source.serialize();
+        e.undo(back);
+        if before == e.source.serialize() {
+            self.status = "これ以上戻せる変更はありません".into();
+            return;
+        }
+        self.refresh(at);
+    }
+
+    fn cursor_source(&self) -> usize {
+        let Some(text) = self.editor.as_ref().map(|e| e.source.serialize()) else { return 0 };
+        self.source_map(&text).get(self.cursor).copied().flatten().unwrap_or(0)
+    }
+
+    /// Enters INSERT the way `o`, `O`, `A`, `I` and `cc` do.
+    fn open_line(&mut self, key: char) {
+        let Some(text) = self.open_buffer().then(|| self.editor.as_ref().map(|e| e.source.serialize())).flatten() else { return };
+        let line = self.source_map(&text).get(self.cursor).copied().flatten();
+        if line.is_none() && key != 'o' {
+            self.status = "この行は元の文書と対応しないため操作できません (i で編集)".into();
+            return;
+        }
+        self.edit_at(line, matches!(key, 'o' | 'A'));
+        let Some(e) = &mut self.editor else { return };
+        match key {
+            'o' => e.open_below(),
+            'O' => e.open_above(),
+            'c' => e.clear_line(),
+            _ => {}
+        }
+    }
+
+    /// nvim-style editing keys of NORMAL; true when `k` was one of them.
+    fn operator_key(&mut self, k: KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let operator = self.operator.take();
+        let KeyCode::Char(c) = k.code else {
+            self.count = 0;
+            return false;
+        };
+        if ctrl {
+            self.count = 0;
+            if c == 'r' {
+                self.undo(false);
+                return true;
+            }
+            return false;
+        }
+        if c.is_ascii_digit() && (c != '0' || self.count > 0) {
+            self.count = (self.count * 10 + c as usize - '0' as usize).min(100_000);
+            self.operator = operator;
+            return true;
+        }
+        let count = std::mem::take(&mut self.count);
+        match (operator, c) {
+            (Some('d'), 'd') => self.take_lines(count, true),
+            (Some('y'), 'y') => self.take_lines(count, false),
+            (Some('c'), 'c') => self.open_line('c'),
+            (_, 'd' | 'y') if self.visual.is_some() => self.take_lines(count, c == 'd'),
+            (_, 'd' | 'y' | 'c') => {
+                self.operator = Some(c);
+                self.count = count;
+            }
+            (_, 'p' | 'P') => self.put(c == 'p', count),
+            (_, 'u') => self.undo(true),
+            (_, 'o' | 'O' | 'A' | 'I') => self.open_line(c),
+            (_, 'j') if count > 0 => self.move_by(count as isize),
+            (_, 'k') if count > 0 => self.move_by(-(count as isize)),
+            (_, 'G') if count > 0 => self.move_by(count as isize - 1 - self.cursor as isize),
+            _ => return false,
+        }
+        true
     }
 
     fn save(&mut self) -> bool {
@@ -257,9 +467,19 @@ impl App {
         saved
     }
 
+    fn tree_dirty(&self) -> bool {
+        self.tree.as_ref().is_some_and(|t| !t.pending.is_empty())
+    }
+
+    fn naming(&self) -> bool {
+        self.tree.as_ref().is_some_and(|t| t.naming.is_some())
+    }
+
     fn quit_unless_dirty(&mut self) {
         if self.dirty() {
             self.notify(UNSAVED);
+        } else if self.tree_dirty() {
+            self.notify("左ペインに未適用の変更があります (Space で適用 / :q! で破棄して終了)");
         } else {
             self.quit = true;
         }
@@ -302,6 +522,7 @@ impl App {
             }
             "q" | "qa" => self.quit_unless_dirty(),
             "q!" | "qa!" => self.quit = true,
+            "wq" | "x" if self.tree_dirty() => self.quit_unless_dirty(),
             "wq" | "x" => self.quit = self.save(),
             "e!" if arg.is_empty() => self.reload(),
             "e" | "e!" if self.dirty() && name == "e" => self.notify(UNSAVED),
@@ -569,6 +790,7 @@ impl App {
         Some((if i == lo.0 { lo.1 } else { 0 }, if i == hi.0 { hi.1 + 1 } else { usize::MAX }))
     }
 
+    /// Copies the shown text of a character selection.
     fn yank(&mut self) {
         let Some((_, al, _)) = self.visual else { return };
         let mut out = vec![];
@@ -647,6 +869,18 @@ impl App {
             }
             return;
         }
+        if self.confirm.is_some() {
+            match k.code {
+                KeyCode::Char('y') => self.apply_tree(),
+                KeyCode::Char('n' | 'q') | KeyCode::Esc => self.confirm = None,
+                _ => {}
+            }
+            return;
+        }
+        if self.tree_focus && self.naming() {
+            self.naming_key(k);
+            return;
+        }
         if let Some(mut palette) = self.palette.take() {
             let headings = self.headings();
             match palette.key(k, self.base(), &headings) {
@@ -702,6 +936,13 @@ impl App {
             return;
         }
         let page = self.height.max(2) as isize;
+        // a character selection yanks what is shown; everything else works on file lines
+        if k.code == KeyCode::Char('y') && self.visual.is_some_and(|v| !v.0) {
+            return self.yank();
+        }
+        if self.operator_key(k) {
+            return;
+        }
 
         match k.code {
             KeyCode::Char('q') => self.quit_unless_dirty(),
@@ -714,7 +955,6 @@ impl App {
             KeyCode::Esc => self.visual = None,
             KeyCode::Char('v') => self.toggle_visual(false),
             KeyCode::Char('V') => self.toggle_visual(true),
-            KeyCode::Char('y') if self.visual.is_some() => self.yank(),
             KeyCode::Char('h') | KeyCode::Left => self.horizontal(-1),
             KeyCode::Char('l') | KeyCode::Right => self.horizontal(1),
             KeyCode::Char('0') => self.line_edge(false),
@@ -740,6 +980,76 @@ impl App {
         }
     }
 
+    fn naming_key(&mut self, k: KeyEvent) {
+        let Some(t) = &mut self.tree else { return };
+        let Some(n) = &mut t.naming else { return };
+        let before = n.text[..n.cursor].chars().next_back().map_or(0, char::len_utf8);
+        let after = n.text[n.cursor..].chars().next().map_or(0, char::len_utf8);
+        match k.code {
+            KeyCode::Esc | KeyCode::Enter => {
+                if let Some(problem) = t.finish_naming() {
+                    self.status = problem.into();
+                }
+            }
+            KeyCode::Left => n.cursor -= before,
+            KeyCode::Right => n.cursor += after,
+            KeyCode::Home => n.cursor = 0,
+            KeyCode::End => n.cursor = n.text.len(),
+            KeyCode::Backspace if before > 0 => {
+                n.cursor -= before;
+                n.text.remove(n.cursor);
+            }
+            KeyCode::Delete if after > 0 => {
+                n.text.remove(n.cursor);
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                n.text.insert(n.cursor, c);
+                n.cursor += c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    fn confirm_tree(&mut self) {
+        let Some(t) = &self.tree else { return };
+        let changes = t.summary();
+        if changes.is_empty() {
+            self.status = "適用する変更はありません".into();
+        } else if self.editor.as_ref().is_some_and(|e| e.dirty() && t.pending.touches(&e.path)) {
+            self.status = "編集中の文書が変更対象です。先に :w で保存してください".into();
+        } else {
+            self.confirm = Some(changes);
+        }
+    }
+
+    /// Applies the tree edits and follows the open document to its new place.
+    fn apply_tree(&mut self) {
+        self.confirm = None;
+        let Some(t) = &mut self.tree else { return };
+        let Some(home) = std::env::var_os("HOME") else {
+            self.status = "HOME がないためゴミ箱を作れません".into();
+            return;
+        };
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let trash = PathBuf::from(home).join(".local/share/tdr/trash").join(stamp.to_string());
+        let pending = t.pending.clone();
+        let root = t.root.clone();
+        let result = t.apply(&trash);
+        let moved = pending.renamed(&self.path);
+        if pending.touches(&self.path) {
+            self.editor = None;
+        }
+        for entry in &mut self.history {
+            entry.path = pending.renamed(&entry.path);
+        }
+        let path = if moved.exists() { moved } else { root };
+        match load(&path) {
+            Ok(doc) => self.install(path, doc, self.cursor, self.scroll),
+            Err(e) => self.status = e,
+        }
+        self.status = result.err().unwrap_or_else(|| "変更を適用しました".into());
+    }
+
     fn open_tree_file(&mut self, p: PathBuf) {
         self.navigate(p, None);
         self.tree_focus = false;
@@ -750,6 +1060,7 @@ impl App {
             .tree
             .as_ref()
             .and_then(|t| t.selected())
+            .filter(|e| e.new.is_none())
             .map(|e| (e.path.clone(), e.is_dir))
         else {
             return;
@@ -767,9 +1078,17 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let Some(t) = &mut self.tree else { return };
         let page = self.height.max(2) as isize;
+        let delete = std::mem::take(&mut self.pending_d);
         match k.code {
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('q') => self.quit_unless_dirty(),
+            KeyCode::Char('c') if ctrl => self.quit_unless_dirty(),
+            KeyCode::Char('i') if !ctrl => t.start_naming(false),
+            KeyCode::Char('a') => t.start_naming(true),
+            KeyCode::Char('o') if !ctrl => t.create(),
+            KeyCode::Char('d') if !ctrl && delete => t.delete(),
+            KeyCode::Char('d') if !ctrl => self.pending_d = true,
+            KeyCode::Char('u') if !ctrl => t.undo(),
+            KeyCode::Char(' ') => self.confirm_tree(),
             KeyCode::Char('o') if ctrl => self.travel(-1),
             KeyCode::Tab => self.travel(1),
             KeyCode::Char('j') | KeyCode::Down => t.move_by(1),
@@ -810,7 +1129,13 @@ impl App {
             }
             return;
         }
-        if let Some(e) = self.editor.as_mut().filter(|_| self.insert) {
+        if self.confirm.is_some() {
+            return;
+        }
+        if self.insert && col < self.tree_w && matches!(kind, MouseEventKind::Down(_)) {
+            self.leave_insert();
+        }
+        if let Some(e) = self.editor.as_mut().filter(|_| self.insert && col >= self.tree_w) {
             e.mouse(kind, col, row);
             return;
         }
@@ -835,6 +1160,9 @@ impl App {
         if self.tree.is_some() && col < self.tree_w {
             self.tree_focus = true;
             let Some(t) = &mut self.tree else { return };
+            if matches!(kind, MouseEventKind::Down(_)) && let Some(problem) = t.finish_naming() {
+                self.status = problem.into();
+            }
             match kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     let i = t.scroll + row as usize;
@@ -879,15 +1207,69 @@ impl App {
         }
     }
 
+    fn draw_tree(&mut self, f: &mut Frame, area: Option<Rect>) {
+        let (Some(t), Some(ta)) = (&mut self.tree, area) else { return };
+        t.keep_visible(ta.height as usize);
+        let inner = ta.width.saturating_sub(1) as usize;
+        let mut cursor = None;
+        let rows: Vec<Line> = t
+            .entries
+            .iter()
+            .enumerate()
+            .skip(t.scroll)
+            .take(ta.height as usize)
+            .map(|(i, e)| {
+                let icon = match e.is_dir {
+                    true if e.new.is_none() && t.is_open(&e.path) => "▾ ",
+                    true => "▸ ",
+                    false => "  ",
+                };
+                let naming = t.naming.as_ref().filter(|_| i == t.sel);
+                let name = naming.map_or_else(|| t.name(e), |n| n.text.clone());
+                let mark = if t.is_deleted(e) {
+                    "- "
+                } else if e.new.is_some() {
+                    "+ "
+                } else if t.is_renamed(e) {
+                    "~ "
+                } else {
+                    ""
+                };
+                let lead = format!("{}{icon}{mark}", "  ".repeat(e.depth));
+                if let Some(n) = naming {
+                    let x = (lead.width() + n.text[..n.cursor].width()).min(inner.saturating_sub(1));
+                    cursor = Some((ta.x + x as u16, ta.y + (i - t.scroll) as u16));
+                }
+                let mut text = format!("{lead}{name}");
+                let w = text.width();
+                text.push_str(&" ".repeat(inner.saturating_sub(w)));
+                let mut st = if e.is_dir { Style::default().fg(Color::Cyan) } else { Style::default() };
+                if e.path == self.path {
+                    st = st.fg(Color::Yellow).add_modifier(Modifier::BOLD);
+                }
+                st = match mark {
+                    "- " => st.fg(Color::Red).add_modifier(Modifier::CROSSED_OUT),
+                    "+ " => st.fg(Color::Green),
+                    "~ " => st.fg(Color::Magenta),
+                    _ => st,
+                };
+                if i == t.sel {
+                    st = st.bg(if self.tree_focus { Color::Rgb(70, 90, 140) } else { Color::Rgb(50, 52, 64) });
+                }
+                Line::styled(text, st)
+            })
+            .collect();
+        let border = if self.tree_focus { Color::Cyan } else { Color::DarkGray };
+        let block = Block::default().borders(Borders::RIGHT).border_style(Style::default().fg(border));
+        f.render_widget(Paragraph::new(rows).block(block), ta);
+        if let Some(position) = cursor.filter(|_| self.tree_focus) {
+            f.set_cursor_position(position);
+        }
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let [body, bar] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
-        if let Some(e) = self.editor.as_mut().filter(|_| self.insert) {
-            e.draw(f, body);
-            mode_bar(f, bar, ("INSERT", Color::Green), e.status_line());
-            self.draw_overlays(f);
-            return;
-        }
         let (tarea, docr) = if self.tree.is_some() && self.tree_visible {
             let tw = (body.width / 3).clamp(12, 32).min(body.width);
             let [a, b] =
@@ -897,6 +1279,13 @@ impl App {
             (None, body)
         };
         self.tree_w = tarea.map_or(0, |a| a.width);
+        if let Some(e) = self.editor.as_mut().filter(|_| self.insert) {
+            e.draw(f, docr);
+            mode_bar(f, bar, ("INSERT", Color::Green), e.status_line());
+            self.draw_tree(f, tarea);
+            self.draw_overlays(f);
+            return;
+        }
         self.height = docr.height as usize;
         let digits = |n: usize| n.max(1).to_string().len() + 1;
         let text_width = |g: usize| (docr.width as usize).saturating_sub(g + 1).max(10);
@@ -948,56 +1337,7 @@ impl App {
             .collect();
         f.render_widget(Paragraph::new(rows), docr);
 
-        if let (Some(t), Some(ta)) = (&mut self.tree, tarea) {
-            t.keep_visible(ta.height as usize);
-            let inner = ta.width.saturating_sub(1) as usize;
-            let rows: Vec<Line> = t
-                .entries
-                .iter()
-                .enumerate()
-                .skip(t.scroll)
-                .take(ta.height as usize)
-                .map(|(i, e)| {
-                    let name = e
-                        .path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let icon = if e.is_dir {
-                        if t.is_open(&e.path) { "▾ " } else { "▸ " }
-                    } else {
-                        "  "
-                    };
-                    let mut text = format!("{}{icon}{name}", "  ".repeat(e.depth));
-                    let w = text.width();
-                    text.push_str(&" ".repeat(inner.saturating_sub(w)));
-                    let mut st = if e.is_dir {
-                        Style::default().fg(Color::Cyan)
-                    } else {
-                        Style::default()
-                    };
-                    if e.path == self.path {
-                        st = st.fg(Color::Yellow).add_modifier(Modifier::BOLD);
-                    }
-                    if i == t.sel {
-                        st = st.bg(if self.tree_focus {
-                            Color::Rgb(70, 90, 140)
-                        } else {
-                            Color::Rgb(50, 52, 64)
-                        });
-                    }
-                    Line::styled(text, st)
-                })
-                .collect();
-            let blk = Block::default()
-                .borders(Borders::RIGHT)
-                .border_style(Style::default().fg(if self.tree_focus {
-                    Color::Cyan
-                } else {
-                    Color::DarkGray
-                }));
-            f.render_widget(Paragraph::new(rows).block(blk), ta);
-        }
+        self.draw_tree(f, tarea);
 
         let mark = if self.dirty() { "●未保存  " } else { "" };
         let status = if self.status.is_empty() {
@@ -1010,7 +1350,18 @@ impl App {
         } else {
             format!(" {mark}{}", self.status)
         };
-        let mode = if self.visual.is_some() { ("VISUAL", Color::Magenta) } else { ("NORMAL", Color::Blue) };
+        let status = if self.tree_focus && self.status.is_empty() {
+            format!(" {mark}[i/a]名前 [o]追加 [dd]削除 [u]取消 [Space]適用 [l]開く [L]文書へ")
+        } else {
+            status
+        };
+        let mode = if self.tree_focus && self.naming() {
+            ("INSERT", Color::Green)
+        } else if self.visual.is_some() {
+            ("VISUAL", Color::Magenta)
+        } else {
+            ("NORMAL", Color::Blue)
+        };
         mode_bar(f, bar, mode, status);
 
         if let Some(m) = &mut self.menu {
@@ -1045,6 +1396,22 @@ impl App {
     }
 
     fn draw_overlays(&self, f: &mut Frame) {
+        if let Some(changes) = &self.confirm {
+            let area = f.area();
+            let room = usize::from(area.height.saturating_sub(6));
+            let mut text: Vec<Line> = changes.iter().take(room).map(|c| Line::raw(format!(" {c}"))).collect();
+            if changes.len() > room {
+                text.push(Line::raw(format!(" 他 {} 件", changes.len() - room)));
+            }
+            text.push(Line::raw(""));
+            text.push(Line::raw(" 削除はゴミ箱 ~/.local/share/tdr/trash へ移動"));
+            let w = (text.iter().map(Line::width).max().unwrap_or(0) as u16 + 4).max(36).min(area.width);
+            let h = (text.len() as u16 + 2).min(area.height);
+            let popup = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+            let block = Block::default().borders(Borders::ALL).title(" 適用しますか? (y / n) ");
+            crate::doc::clear_popup(f, popup);
+            f.render_widget(Paragraph::new(text).block(block), popup);
+        }
         if let Some(p) = &self.palette {
             p.draw(f, self.base(), &self.headings());
         }
@@ -1065,10 +1432,11 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
     let mut last = None;
     while !app.quit {
         // wide chars make ratatui's diff drift from the terminal when the pane layout changes
-        let overlay = (app.menu.is_some(), app.help);
+        let overlay = (app.menu.is_some(), app.help, app.confirm.is_some());
+        let tree = app.tree.as_ref().map(|t| (t.sel, t.scroll, t.entries.len(), t.naming.as_ref().map(|n| n.text.clone())));
         let editing = app.editor.as_ref().filter(|_| app.insert).map(|e| (e.sel, e.scroll));
         let command = app.palette.as_ref().map(|p| (p.input.clone(), p.selected));
-        let sig = (command, app.tree_visible, app.path.clone(), overlay, term.size()?, app.cursor, app.scroll, app.hscroll, app.wrap, editing);
+        let sig = (tree, command, app.tree_visible, app.path.clone(), overlay, term.size()?, app.cursor, app.scroll, app.hscroll, app.wrap, editing);
         if last.as_ref() != Some(&sig) {
             term.clear()?;
             last = Some(sig);
@@ -1189,13 +1557,23 @@ const HELP: &[&str] = &[
     "Space            リンクへ移動 (なければページ送り)",
     "Enter            操作リスト",
     "Ctrl+o / Ctrl+i  戻る / 進む",
-    "v / V, y         選択 (文字 / 行), ヤンク",
+    "v / V, y / d     選択 (文字 / 行), コピー / 削除",
+    "dd / yy / p P    行の削除 / コピー / 貼り付け",
+    "o O / A I / cc   行を追加 / 行末・行頭から / 書き直して INSERT",
+    "u / Ctrl+r       元に戻す / やり直し",
+    "3dd, 5j          回数指定",
     "e                ツリー表示の切り替え",
     "H / L            ツリー / 文書へ移動",
-    "i                INSERT (その行を編集)",
+    "i                INSERT (その行を編集、右ペインのみ)",
     ": / ;            コマンド (:w :q :wq :e! など、Tab で補完)",
     "Ctrl+s           保存",
     "q                終了",
+    "",
+    "── 左ペイン ──",
+    "i / a            名前を編集 (Esc で確定)",
+    "o                追加 (末尾 / でフォルダ)",
+    "dd / u           削除予定 / 取り消し",
+    "Space            変更を確認して適用",
     "",
     "── INSERT ──",
     "Esc              NORMAL へ",
@@ -1205,7 +1583,8 @@ const HELP: &[&str] = &[
     "/                挿入 (/h1 /table /link など)",
     "Ctrl+k           リンクの挿入・編集",
     "Ctrl+/           ソース表示の切り替え",
-    "Tab / Shift+Tab  次 / 前のセル、リストの字下げ",
+    "Tab / Shift+Tab  次 / 前のセル、リストを深く / 浅く",
+    "## [] \" ``` ---  行頭で入力して Space で変換",
     "Ctrl+t           チェックの切り替え",
     "Alt+↑↓           ブロックを移動",
     "Ctrl+s           保存",

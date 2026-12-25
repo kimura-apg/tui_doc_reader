@@ -205,10 +205,18 @@ pub fn editing(text: &str, before: &str, level: u8, max_cols: usize) -> Option<(
     if !(1..=3).contains(&level) || max_cols == 0 {
         return None;
     }
+    // an empty heading shows its level in grey, so typing the marker visibly changes the line
+    let (shown, faint) = match text {
+        "" => (format!("見出し {level}"), true),
+        _ => (text.to_string(), false),
+    };
     let mut state = r.state.lock().ok()?;
     let key = (text.to_string(), level, max_cols);
     if state.editing.as_ref().is_none_or(|(k, _)| *k != key) {
-        let image = rasterize(&r.font, text, level, r.cell, max_cols).map(|(pixels, cols, rows)| {
+        let image = rasterize(&r.font, &shown, level, r.cell, max_cols).map(|(mut pixels, cols, rows)| {
+            if faint {
+                pixels.chunks_mut(4).for_each(|p| p[3] /= 3);
+            }
             let size = (u32::from(cols) * r.cell.0, u32::from(rows) * r.cell.1);
             state.edit_pending = Some(transmit(EDIT_ID, &pixels, size, cols, rows));
             Image { id: EDIT_ID, cols, rows }
