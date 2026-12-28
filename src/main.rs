@@ -246,7 +246,9 @@ impl App {
                 self.tree_visible = config.tree && self.tree.is_some() || self.path.is_dir();
                 self.tree_focus &= self.tree_visible;
             }
-            SettingStep::Changed(Key::Images | Key::Mermaid) => {
+            SettingStep::Changed(Key::Images | Key::Mermaid | Key::Theme) => {
+                mermaid::set_style(&config.mermaid_theme, &config.mermaid_colors);
+                heading::forget_diagrams();
                 heading::set_enabled(config.images);
                 heading::set_diagrams(config.mermaid_image);
                 self.width = 0;
@@ -1733,13 +1735,28 @@ fn self_update() -> i32 {
 
 fn main() -> std::io::Result<()> {
     let Some(arg) = std::env::args().nth(1) else {
-        eprintln!("usage: tdr <file.md|file.adoc|dir> | tdr config | tdr update | tdr completions zsh | tdr -v");
+        eprintln!("usage: tdr <file.md|file.adoc|dir> | tdr config | tdr update | tdr icons add <name> | tdr completions zsh | tdr -v");
         std::process::exit(2);
     };
     if arg == "-v" || arg == "--version" {
         let commit = env!("TDR_COMMIT");
         let commit = if commit.is_empty() { String::new() } else { format!(" ({commit})") };
         println!("tdr {}{commit}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if arg == "icons" {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let ("add", Some(name)) = (args.first().map_or("", String::as_str), args.get(1)) else {
+            eprintln!("usage: tdr icons add <name>   (e.g. logos)");
+            std::process::exit(2);
+        };
+        match mermaid::add_icons(name).map(|p| p.display().to_string()) {
+            Ok(path) => println!("追加しました: {path}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         return Ok(());
     }
     if arg == "completions" {
@@ -1770,6 +1787,7 @@ fn main() -> std::io::Result<()> {
     let (config, warning) = config::load();
     let (images, diagrams, through_nvim) = (config.images, config.mermaid_image, config.nvim_images);
     let font = config.heading_font.clone();
+    mermaid::set_style(&config.mermaid_theme, &config.mermaid_colors);
     app.apply(config);
     app.status = warning.or_else(completion::auto_setup).unwrap_or_default();
     let mut term = ratatui::init();

@@ -326,6 +326,13 @@ fn fit((width, height): (u32, u32), cell: (u32, u32), max_cols: usize) -> (u16, 
     (cols as u16, rows as u8)
 }
 
+/// Drops drawn diagrams so that they are drawn again, as after a colour change.
+pub fn forget_diagrams() {
+    if let Some(mut state) = RENDERER.get().and_then(|r| r.state.lock().ok()) {
+        state.cache.retain(|key, _| key.1 != 0);
+    }
+}
+
 /// Why a diagram is text although pictures were asked for.
 pub fn diagram_problem() -> Option<&'static str> {
     if !DIAGRAMS.load(Ordering::Relaxed) {

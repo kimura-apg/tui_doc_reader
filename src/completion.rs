@@ -3,9 +3,11 @@ use std::path::{Path, PathBuf};
 
 pub const ZSH: &str = r#"_tdr() {
   if (( CURRENT == 2 )); then
-    local -a commands=('update:update tdr to the latest version' 'config:view and edit settings' 'completions:print a shell completion script' '--version:show the version')
+    local -a commands=('update:update tdr to the latest version' 'config:view and edit settings' 'icons:add an icon set for diagrams' 'completions:print a shell completion script' '--version:show the version')
     _describe -t commands command commands
     _files -g '*.(md|markdown|adoc|asciidoc)(-.)'
+  elif [[ $words[2] == icons ]]; then
+    (( CURRENT == 3 )) && compadd add
   elif [[ $words[2] == completions ]]; then
     compadd zsh
   fi

@@ -10,24 +10,45 @@ pub struct Config {
     pub insert_numbers: bool,
     /// experimental: images from inside nvim's `:terminal`
     pub nvim_images: bool,
+    pub mermaid_theme: String,
+    /// `themeVariables` overrides from `[mermaid_colors]`
+    pub mermaid_colors: Vec<(String, String)>,
     pub heading_font: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { wrap: true, tree: false, images: true, mermaid_image: true, insert_numbers: true, nvim_images: false, heading_font: None }
+        Config { wrap: true, tree: false, images: true, mermaid_image: true, insert_numbers: true, nvim_images: false, mermaid_theme: "dark".into(), mermaid_colors: vec![], heading_font: None }
     }
 }
 
 fn parse(src: &str) -> (Config, Vec<usize>) {
     let mut config = Config::default();
     let mut invalid = vec![];
+    let mut colors = false;
     for (i, line) in src.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
+        let line = line[..comment_at(line)].trim();
         if line.is_empty() {
             continue;
         }
+        if line.starts_with('[') {
+            colors = line == "[mermaid_colors]";
+            if !colors {
+                invalid.push(i + 1);
+            }
+            continue;
+        }
         let (key, value) = line.split_once('=').map_or((line, ""), |(k, v)| (k.trim(), v.trim()));
+        if colors {
+            match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+                // both end up inside a Mermaid directive
+                Some(color) if is_name(key) && color.chars().all(|c| c.is_ascii_alphanumeric() || "#(),.% -".contains(c)) => {
+                    config.mermaid_colors.push((key.to_string(), color.to_string()));
+                }
+                _ => invalid.push(i + 1),
+            }
+            continue;
+        }
         match (key, value.parse::<bool>()) {
             ("wrap", Ok(v)) => config.wrap = v,
             ("tree", Ok(v)) => config.tree = v,
@@ -35,6 +56,9 @@ fn parse(src: &str) -> (Config, Vec<usize>) {
             ("mermaid", _) if matches!(value, "\"ascii\"" | "\"image\"") => config.mermaid_image = value == "\"image\"",
             ("insert_numbers", Ok(v)) => config.insert_numbers = v,
             ("nvim_images", Ok(v)) => config.nvim_images = v,
+            ("mermaid_theme", _) if crate::mermaid::THEMES.iter().any(|t| value == format!("\"{t}\"")) => {
+                config.mermaid_theme = value.trim_matches('"').to_string();
+            }
             ("heading_font", _) if value.len() > 2 && value.starts_with('"') && value.ends_with('"') => {
                 config.heading_font = Some(value[1..value.len() - 1].to_string());
             }
@@ -42,6 +66,21 @@ fn parse(src: &str) -> (Config, Vec<usize>) {
         }
     }
     (config, invalid)
+}
+
+fn is_name(key: &str) -> bool {
+    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Start of the comment; a `#` inside a quoted colour is not one.
+fn comment_at(line: &str) -> usize {
+    let mut quoted = false;
+    line.char_indices()
+        .find(|&(_, c)| {
+            quoted ^= c == '"';
+            c == '#' && !quoted
+        })
+        .map_or(line.len(), |(i, _)| i)
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -56,9 +95,17 @@ pub fn path() -> Option<PathBuf> {
 fn update(src: &str, key: &str, value: Option<&str>) -> String {
     let mut out = String::new();
     let mut found = false;
-    for line in src.lines() {
-        let (body, comment) = line.find('#').map_or((line, ""), |i| line.split_at(i));
-        if body.split_once('=').map_or(body, |p| p.0).trim() != key {
+    // keys of ours belong above the first section
+    let top = src.lines().position(|l| l.trim_start().starts_with('['));
+    for (i, line) in src.lines().enumerate() {
+        if Some(i) == top {
+            if let Some(value) = value.filter(|_| !found) {
+                out.push_str(&format!("{key} = {value}\n"));
+                found = true;
+            }
+        }
+        let (body, comment) = line.split_at(comment_at(line));
+        if top.is_some_and(|t| i >= t) || body.split_once('=').map_or(body, |p| p.0).trim() != key {
             out.push_str(line);
             out.push('\n');
             continue;
@@ -126,5 +173,16 @@ mod tests {
         let out = update(&update(src, "wrap", Some("false")), "heading_font", None);
         assert_eq!(out, "# mine\nwrap = false # keep\nfoo = 1\n");
         assert_eq!(update(&out, "tree", Some("true")), format!("{out}tree = true\n"));
+    }
+
+    #[test]
+    fn colour_section_keeps_hashes_and_stays_last() {
+        let src = "wrap = true\n[mermaid_colors] # mine\nbackground = \"#1e1e2e\" # base\nbad = \"'}\"\n";
+        let (config, invalid) = parse(src);
+        assert_eq!(config.mermaid_colors, [("background".to_string(), "#1e1e2e".to_string())]);
+        assert_eq!(invalid, [4]);
+        let saved = update(src, "mermaid_theme", Some("\"forest\""));
+        assert!(saved.starts_with("wrap = true\nmermaid_theme = \"forest\"\n[mermaid_colors]"), "{saved}");
+        assert_eq!(parse(&saved).0.mermaid_theme, "forest");
     }
 }

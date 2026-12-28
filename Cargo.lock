@@ -2861,6 +2861,7 @@ dependencies = [
  "open",
  "pulldown-cmark",
  "ratatui",
+ "serde_json",
  "syntect",
  "unicode-width",
 ]

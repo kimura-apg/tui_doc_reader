@@ -209,6 +209,7 @@ wrap = true   # false starts in horizontal scroll mode
 tree = false  # true also shows the tree when opening a file
 images = true # false keeps headings at the normal size
 mermaid = "image"     # "ascii" draws diagrams as text
+mermaid_theme = "dark" # dark / default / forest / neutral / base
 nvim_images = false   # experimental: images inside nvim's :terminal
 insert_numbers = true # false hides line numbers in INSERT
 # heading_font = "/path/to/font.otf"
@@ -233,7 +234,23 @@ Headings (`=`), paragraphs, `*bold*` `_italic_` `` `code` `` `#highlight#`, supe
 
 ### Mermaid
 
-A ` ```mermaid ` fence (`[mermaid]` + `----` in AsciiDoc). Diagrams are drawn by [merman](https://github.com/Latias94/merman). On Ghostty / kitty (outside tmux) they are images; inside nvim's `:terminal` that needs the experimental `nvim_images = true`, which sends image data straight to the terminal nvim runs on (needs `termguicolors`; the screen may glitch). set `mermaid = "ascii"` for text art. Icon packs such as `logos:` are not bundled: images show `?` in their place, text art leaves them out. In AsciiDoc, `image::x.svg[]` with `x.mmd` next to it draws the diagram in place of the image.
+A ` ```mermaid ` fence (`[mermaid]` + `----` in AsciiDoc). Diagrams are drawn by [merman](https://github.com/Latias94/merman). On Ghostty / kitty (outside tmux) they are images; inside nvim's `:terminal` that needs the experimental `nvim_images = true`, which sends image data straight to the terminal nvim runs on (needs `termguicolors`; the screen may glitch). set `mermaid = "ascii"` for text art. Icon packs such as `logos:` are not bundled: run `tdr icons add logos` (needs `curl`; saved under `~/.config/tdr/icons/`, any Iconify JSON placed there works) or images show `?`. Text art leaves icons out.
+
+Pictures use `mermaid_theme`; single colours can be overridden with Mermaid `themeVariables` names in a section at the end of the config file:
+
+```toml
+[mermaid_colors]
+background = "#1e1e2e"
+primaryColor = "#313244"
+primaryTextColor = "#cdd6f4"
+lineColor = "#89b4fa"
+# architecture diagrams
+archGroupBorderColor = "#6c7086"
+archEdgeColor = "#89b4fa"
+archEdgeArrowColor = "#89b4fa"
+```
+
+`mermaid_theme = "base"` follows these overrides most closely. In AsciiDoc, `image::x.svg[]` with `x.mmd` next to it draws the diagram in place of the image.
 
 - `graph` / `flowchart`: always drawn top to bottom (`LR` too). Edges between adjacent levels are drawn as lines; edges that skip levels or form cycles are listed below the diagram
 - `sequenceDiagram`: participants, sync / async / dashed messages, self messages

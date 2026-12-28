@@ -22,16 +22,18 @@ pub enum Key {
     Images,
     Mermaid,
     NvimImages,
+    Theme,
     InsertNumbers,
     HeadingFont,
 }
 
 /// (section shown above the item, item, label, file key, explanation)
-const ITEMS: [(&str, Key, &str, &str, &str); 7] = [
+const ITEMS: [(&str, Key, &str, &str, &str); 8] = [
     ("表示", Key::Wrap, "画面内に折り返す", "wrap", "起動時の表示。OFF は横スクロール表示"),
     ("", Key::Tree, "開くときにツリーを表示", "tree", "ファイルを開いたときも左ペインを出す"),
     ("", Key::Images, "見出しを大きく表示", "images", "Ghostty / kitty で見出し 1〜3 を大きく描く"),
     ("", Key::Mermaid, "Mermaid を画像で表示", "mermaid", "Ghostty / kitty で画像にする。OFF は文字で描く (ascii)"),
+    ("", Key::Theme, "Mermaid の配色", "mermaid_theme", "画像の配色。細かい色は設定ファイルの [mermaid_colors]"),
     ("", Key::NvimImages, "nvim 内でも画像 (実験的)", "nvim_images", "nvim の :terminal で外側へ直接送る。崩れることあり。次の起動から"),
     ("編集", Key::InsertNumbers, "INSERT の行番号", "insert_numbers", "INSERT 中も行番号を出す"),
     ("フォント", Key::HeadingFont, "見出しのフォント", "heading_font", "フォントファイルのパス。空なら自動。次の起動から反映"),
@@ -68,7 +70,7 @@ impl Settings {
             Key::Mermaid => Some(&mut config.mermaid_image),
             Key::NvimImages => Some(&mut config.nvim_images),
             Key::InsertNumbers => Some(&mut config.insert_numbers),
-            Key::HeadingFont => None,
+            Key::HeadingFont | Key::Theme => None,
         }
     }
 
@@ -95,6 +97,13 @@ impl Settings {
         let (_, key, _, name, _) = ITEMS[self.selected];
         let mut next = self.config.clone();
         let mut fallback = Config::default();
+        if key == Key::Theme {
+            let themes = crate::mermaid::THEMES;
+            let at = themes.iter().position(|t| *t == next.mermaid_theme).unwrap_or(0);
+            next.mermaid_theme = themes[if reset { 0 } else { (at + 1) % themes.len() }].to_string();
+            let value = (!reset).then(|| format!("\"{}\"", next.mermaid_theme));
+            return self.store(name, value, next, key);
+        }
         let Some(flag) = Self::flag(&mut next, key) else {
             if reset {
                 next.heading_font = None;
@@ -184,6 +193,7 @@ impl Settings {
             let value = match Self::flag(&mut self.config.clone(), key) {
                 Some(&mut true) => Span::styled("● ON ", Style::default().fg(Color::Green)),
                 Some(&mut false) => Span::styled("○ OFF", dim()),
+                None if key == Key::Theme => Span::styled(self.config.mermaid_theme.clone(), Style::default().fg(Color::Yellow)),
                 None => {
                     let typed = self.input.as_ref().map(|t| format!("{t}▏"));
                     let text = typed.or_else(|| self.config.heading_font.clone()).unwrap_or_else(|| "(自動)".into());

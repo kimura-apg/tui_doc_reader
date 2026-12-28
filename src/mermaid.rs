@@ -1,10 +1,13 @@
 //! Mermaid through `merman`: text art for every terminal, PNG for those that show images.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{LazyLock, Mutex, RwLock};
 
 use merman::ascii::AsciiRenderOptions;
 use merman::svg::export::RasterOptions;
+use merman::svg::{IconPack, IconRegistry};
 use merman::{AsciiRequest, OperationControl, PngRequest, RenderOutput, RenderRequest, Renderer, SvgRequest};
 
 static ART: LazyLock<Mutex<HashMap<String, Option<Vec<String>>>>> = LazyLock::new(Mutex::default);
@@ -39,16 +42,104 @@ fn without_icon_packs(src: &str) -> String {
     src.lines().map(strip).collect::<Vec<_>>().join("\n")
 }
 
-/// PNG on a dark background, `scale` times Mermaid's own pixel size.
+pub const THEMES: [&str; 5] = ["dark", "default", "forest", "neutral", "base"];
+const PACK_URL: &str = "https://raw.githubusercontent.com/iconify/icon-sets/master/json";
+
+/// theme name and `themeVariables` overrides for pictures
+static STYLE: RwLock<Option<(String, Vec<(String, String)>)>> = RwLock::new(None);
+
+pub fn set_style(theme: &str, colors: &[(String, String)]) {
+    if let Ok(mut style) = STYLE.write() {
+        *style = Some((theme.to_string(), colors.to_vec()));
+    }
+}
+
+/// The directive that applies the style; the config reader keeps quotes out of both parts.
+fn directive() -> String {
+    let style = STYLE.read().ok().and_then(|s| s.clone());
+    let (theme, colors) = style.unwrap_or_else(|| (THEMES[0].to_string(), vec![]));
+    let variables: Vec<String> = colors.iter().map(|(k, v)| format!("'{k}':'{v}'")).collect();
+    format!("%%{{init: {{'theme':'{theme}','themeVariables':{{{}}}}}}}%%", variables.join(","))
+}
+
+fn icon_dir() -> Option<PathBuf> {
+    Some(crate::config::path()?.with_file_name("icons"))
+}
+
+static ICONS: LazyLock<Option<IconRegistry>> = LazyLock::new(|| {
+    let packs: Vec<Vec<u8>> = std::fs::read_dir(icon_dir()?)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| Some(within_limits(std::fs::read(p).ok()?)))
+        // one broken file must not take the other packs with it
+        .filter(|bytes| registry(&[bytes]).is_some())
+        .collect();
+    registry(&packs.iter().collect::<Vec<_>>())
+});
+
+/// merman refuses a whole pack over one huge icon (`logos` has some), so those are left out.
+fn within_limits(pack: Vec<u8>) -> Vec<u8> {
+    const MAX_BODY: usize = 262_144;
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&pack) else { return pack };
+    let Some(icons) = json.get_mut("icons").and_then(|i| i.as_object_mut()) else { return pack };
+    icons.retain(|_, icon| icon["body"].as_str().is_none_or(|b| b.len() <= MAX_BODY));
+    let kept: std::collections::HashSet<String> = icons.keys().cloned().collect();
+    if let Some(aliases) = json.get_mut("aliases").and_then(|a| a.as_object_mut()) {
+        aliases.retain(|_, alias| alias["parent"].as_str().is_some_and(|p| kept.contains(p)));
+    }
+    serde_json::to_vec(&json).unwrap_or(pack)
+}
+
+fn registry(packs: &[&Vec<u8>]) -> Option<IconRegistry> {
+    IconRegistry::from_packs(packs.iter().map(|bytes| IconPack::new(bytes.as_slice()))).ok()
+}
+
+/// `tdr icons add <name>`: fetches an Iconify icon set such as `logos`.
+pub fn add_icons(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(format!("アイコンセット名が正しくありません: {name}"));
+    }
+    let dir = icon_dir().ok_or("HOME がないため保存できません")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (path, part) = (dir.join(format!("{name}.json")), dir.join(format!("{name}.part")));
+    let fetched = fetch(&format!("{PACK_URL}/{name}.json"), &part);
+    let checked = fetched.and_then(|()| {
+        let bytes = within_limits(std::fs::read(&part).map_err(|e| e.to_string())?);
+        registry(&[&bytes]).ok_or_else(|| "アイコンセットとして読めません".to_string())?;
+        std::fs::rename(&part, &path).map_err(|e| e.to_string())
+    });
+    let _ = std::fs::remove_file(&part);
+    checked.map(|()| path)
+}
+
+fn fetch(url: &str, to: &Path) -> Result<(), String> {
+    let status = Command::new("curl").args(["-fsSL", "--max-time", "120", "-o"]).arg(to).arg(url).status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(_) => Err(format!("取得できません: {url}")),
+        Err(e) => Err(format!("curl を実行できません: {e}")),
+    }
+}
+
+/// PNG in the configured colours, `scale` times Mermaid's own pixel size.
 pub fn png(src: &str, scale: f32) -> Option<Vec<u8>> {
     // a source with its own front matter or directive keeps its theme
     let themed = if src.trim_start().starts_with("---") || src.contains("%%{") {
         src.to_string()
     } else {
-        format!("%%{{init: {{'theme':'dark'}}}}%%\n{src}")
+        format!("{}\n{src}", directive())
     };
-    let request = PngRequest { svg: SvgRequest::default(), options: RasterOptions::default().with_scale(scale) };
-    match Renderer::new().render(RenderRequest::png(&themed, OperationControl::new(), request)) {
+    let mut svg = SvgRequest::default();
+    if let Some(icons) = ICONS.as_ref() {
+        svg.environment = svg.environment.with_icon_registry(icons.clone());
+    }
+    let mut options = RasterOptions::default().with_scale(scale);
+    let background = STYLE.read().ok().and_then(|s| s.as_ref()?.1.iter().find(|c| c.0 == "background").map(|c| c.1.clone()));
+    if let Some(color) = background {
+        options = options.with_matte(color);
+    }
+    match Renderer::new().render(RenderRequest::png(&themed, OperationControl::new(), PngRequest { svg, options })) {
         Ok(RenderOutput::Png(Some(out))) => Some(out.bytes().to_vec()),
         _ => None,
     }
