@@ -1,7 +1,7 @@
 //! Large headings and diagrams as images, placed with kitty's Unicode placeholders so they scroll like text.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -87,6 +87,29 @@ fn unsupported() -> Option<&'static str> {
     (!kitty).then_some("Ghostty / kitty 以外の端末です")
 }
 
+/// Asks the terminal itself: multiplexers may leave the window's pixel size at zero. Needs raw mode.
+fn query_cell() -> Option<(u32, u32)> {
+    let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+    // every terminal answers the device attributes request, so the read ends without a timeout
+    tty.write_all(b"\x1b[16t\x1b[c").ok()?;
+    let mut reply = vec![];
+    let mut byte = [0];
+    while reply.len() < 256 && tty.read(&mut byte).ok()? == 1 {
+        reply.push(byte[0]);
+        if byte[0] == b'c' && reply.windows(3).any(|w| w == b"\x1b[?") {
+            break;
+        }
+    }
+    parse_cell(&String::from_utf8_lossy(&reply))
+}
+
+/// `(width, height)` from the `CSI 6 ; height ; width t` report.
+fn parse_cell(reply: &str) -> Option<(u32, u32)> {
+    let (height, width) = reply.split_once("\x1b[6;")?.1.split_once('t')?.0.split_once(';')?;
+    let cell: (u32, u32) = (width.parse().ok()?, height.parse().ok()?);
+    (cell.0 > 0 && cell.1 > 0).then_some(cell)
+}
+
 fn load_font(path: Option<&str>) -> Option<FontVec> {
     let load = |path: &str, index: u32| FontVec::try_from_vec_and_index(std::fs::read(path).ok()?, index).ok();
     if let Some(path) = path {
@@ -110,11 +133,13 @@ pub fn init(font: Option<&str>) -> Option<String> {
         return None;
     }
     let size = ratatui::crossterm::terminal::window_size().ok();
-    let Some(size) = size.filter(|s| s.width != 0 && s.height != 0 && s.columns != 0 && s.rows != 0) else {
+    let from_size = size
+        .filter(|s| s.width != 0 && s.height != 0 && s.columns != 0 && s.rows != 0)
+        .map(|s| (u32::from(s.width / s.columns), u32::from(s.height / s.rows)));
+    let Some(cell) = from_size.or_else(query_cell) else {
         let _ = UNSUPPORTED.set("端末がセルの大きさを返しません");
         return None;
     };
-    let cell = (u32::from(size.width / size.columns), u32::from(size.height / size.rows));
     let font = load_font(font);
     let problem = font.is_none().then(|| "見出し用のフォントが読めないため通常表示にします (設定 heading_font)".into());
     let _ = RENDERER.set(Renderer { font, cell, state: Mutex::default() });
@@ -358,6 +383,13 @@ mod tests {
         assert_eq!(fit((200, 100), (10, 20), 80), (20, 5));
         assert_eq!(fit((2000, 1000), (10, 20), 80), (80, 20));
         assert_eq!(fit((1000, 4000), (10, 20), 100), (32, 64));
+    }
+
+    #[test]
+    fn reads_the_cell_size_report() {
+        assert_eq!(parse_cell("\x1b[6;31;16t\x1b[?62;22c"), Some((16, 31)));
+        assert_eq!(parse_cell("\x1b[?62;22c"), None);
+        assert_eq!(parse_cell("\x1b[6;0;0t"), None);
     }
 
     #[test]
