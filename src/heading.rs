@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use ab_glyph::{Font, FontVec, Glyph, PxScale, ScaleFont, point};
@@ -60,6 +60,8 @@ struct State {
 
 static RENDERER: OnceLock<Renderer> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// how many of the numbered images the terminal has received
+static SENT: AtomicU32 = AtomicU32::new(0);
 static DIAGRAMS: AtomicBool = AtomicBool::new(true);
 /// why this terminal gets no images
 static UNSUPPORTED: OnceLock<&str> = OnceLock::new();
@@ -334,13 +336,14 @@ pub fn diagram_problem() -> Option<&'static str> {
 }
 
 /// Picture of a Mermaid diagram, or `None` to show it as text.
-pub fn diagram(source: &str, max_cols: usize) -> Option<Image> {
+/// `place` keeps two copies of one diagram apart: an image id must not move to another spot.
+pub fn diagram(source: &str, max_cols: usize, place: usize) -> Option<Image> {
     let r = RENDERER.get().filter(|_| DIAGRAMS.load(Ordering::Relaxed))?;
     if max_cols == 0 {
         return None;
     }
     let mut state = r.state.lock().ok()?;
-    let key = (source.to_string(), 0, max_cols);
+    let key = (format!("{place}\0{source}"), 0, max_cols);
     if let Some(&found) = state.cache.get(&key) {
         return found;
     }
@@ -386,6 +389,11 @@ pub fn editing(text: &str, before: &str, level: u8, max_cols: usize) -> Option<(
     Some((image, column(font, text, before, level, r.cell, max_cols)))
 }
 
+/// Cells must not name an image before its data arrived: data and cells may take separate routes.
+pub fn ready(id: u32) -> bool {
+    id == EDIT_ID || id < FIRST_ID + SENT.load(Ordering::Relaxed)
+}
+
 /// The text of one row of an image; its foreground colour must be `Rgb` of the id's bytes.
 pub fn placeholder(row: u8, cols: u16) -> String {
     let mut out = String::from(PLACEHOLDER);
@@ -421,6 +429,7 @@ pub fn flush(out: &mut impl Write) -> std::io::Result<bool> {
         send(out, &escape)?;
     }
     out.flush()?;
+    SENT.store(state.count, Ordering::Relaxed);
     Ok(true)
 }
 

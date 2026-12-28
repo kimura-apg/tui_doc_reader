@@ -241,7 +241,7 @@ fn hard_wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
 
 fn diagram_lines(src: &str, b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
     let prefix = Seg::new(b.prefix.clone(), dim());
-    let image = heading::diagram(src, width.saturating_sub(b.prefix.width()));
+    let image = heading::diagram(src, width.saturating_sub(b.prefix.width()), bi);
     if image.is_none()
         && let Some(problem) = heading::diagram_problem()
     {
@@ -274,6 +274,9 @@ fn heading_image(b: &Block, level: u8, width: usize) -> Option<Image> {
 }
 
 pub fn image_span(image: Image, row: u8) -> Span<'static> {
+    if !heading::ready(image.id) {
+        return Span::raw(spaces(usize::from(image.cols)));
+    }
     let [_, r, g, b] = image.id.to_be_bytes();
     Span::styled(heading::placeholder(row, image.cols), Style::default().fg(Color::Rgb(r, g, b)))
 }
