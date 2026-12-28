@@ -59,6 +59,8 @@ struct State {
 static RENDERER: OnceLock<Renderer> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static DIAGRAMS: AtomicBool = AtomicBool::new(true);
+/// why this terminal gets no images
+static UNSUPPORTED: OnceLock<&str> = OnceLock::new();
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
@@ -72,14 +74,17 @@ fn renderer() -> Option<&'static Renderer> {
     RENDERER.get().filter(|_| ENABLED.load(Ordering::Relaxed))
 }
 
-fn supported() -> bool {
+fn unsupported() -> Option<&'static str> {
     let var = |n: &str| std::env::var(n).unwrap_or_default();
     // tmux needs passthrough wrapping, which is not done here
-    std::env::var_os("TMUX").is_none()
-        && (std::env::var_os("KITTY_WINDOW_ID").is_some()
-            || var("TERM").contains("kitty")
-            || var("TERM").contains("ghostty")
-            || var("TERM_PROGRAM") == "ghostty")
+    if std::env::var_os("TMUX").is_some() {
+        return Some("tmux の中では表示できません");
+    }
+    let kitty = std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || var("TERM").contains("kitty")
+        || var("TERM").contains("ghostty")
+        || var("TERM_PROGRAM") == "ghostty";
+    (!kitty).then_some("Ghostty / kitty 以外の端末です")
 }
 
 fn load_font(path: Option<&str>) -> Option<FontVec> {
@@ -100,13 +105,15 @@ fn load_font(path: Option<&str>) -> Option<FontVec> {
 
 /// Returns a message when images were wanted on a capable terminal but cannot be drawn.
 pub fn init(font: Option<&str>) -> Option<String> {
-    if !supported() {
+    if let Some(reason) = unsupported() {
+        let _ = UNSUPPORTED.set(reason);
         return None;
     }
-    let size = ratatui::crossterm::terminal::window_size().ok()?;
-    if size.width == 0 || size.height == 0 || size.columns == 0 || size.rows == 0 {
+    let size = ratatui::crossterm::terminal::window_size().ok();
+    let Some(size) = size.filter(|s| s.width != 0 && s.height != 0 && s.columns != 0 && s.rows != 0) else {
+        let _ = UNSUPPORTED.set("端末がセルの大きさを返しません");
         return None;
-    }
+    };
     let cell = (u32::from(size.width / size.columns), u32::from(size.height / size.rows));
     let font = load_font(font);
     let problem = font.is_none().then(|| "見出し用のフォントが読めないため通常表示にします (設定 heading_font)".into());
@@ -242,6 +249,15 @@ fn fit((width, height): (u32, u32), cell: (u32, u32), max_cols: usize) -> (u16, 
         rows = limit;
     }
     (cols as u16, rows as u8)
+}
+
+/// Why a diagram is text although pictures were asked for.
+pub fn diagram_problem() -> Option<&'static str> {
+    if !DIAGRAMS.load(Ordering::Relaxed) {
+        return None;
+    }
+    // neither is set before `init`, as in tests
+    UNSUPPORTED.get().copied().or_else(|| RENDERER.get().map(|_| "図の描画に失敗しました"))
 }
 
 /// Picture of a Mermaid diagram, or `None` to show it as text.

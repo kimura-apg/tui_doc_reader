@@ -300,7 +300,7 @@ impl App {
             .iter()
             .map(|l| match self.doc.blocks.get(l.block).map(|b| &b.kind) {
                 // diagrams do not show their source text line for line
-                Some(Kind::Diagram(_)) => String::new(),
+                Some(Kind::Diagram(src)) if mermaid::ascii(src).is_some() => String::new(),
                 _ => l.segs.iter().map(|s| s.text.as_str()).collect(),
             })
             .collect();

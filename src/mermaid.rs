@@ -16,7 +16,8 @@ pub fn ascii(src: &str) -> Option<Vec<String>> {
     }
     let request = AsciiRequest { options: AsciiRenderOptions::unicode(), ..Default::default() };
     let art = match Renderer::new().render(RenderRequest::ascii(&without_icon_packs(src), OperationControl::new(), request)) {
-        Ok(RenderOutput::Ascii(Some(out))) => Some(out.text.trim_end().lines().map(|l| l.trim_end().to_string()).collect()),
+        // the thin pointers stop short of the box they aim at
+        Ok(RenderOutput::Ascii(Some(out))) => Some(out.text.trim_end().lines().map(|l| l.trim_end().replace('►', "▶").replace('◄', "◀")).collect()),
         _ => None,
     };
     ART.lock().ok()?.insert(src.to_string(), art.clone());
@@ -75,7 +76,7 @@ mod tests {
         ];
         for s in samples {
             let art = ascii(s).unwrap_or_else(|| panic!("no art: {s}")).join("\n");
-            assert!(!art.is_empty() && !art.contains("logos:"), "{art}");
+            assert!(!art.is_empty() && !art.contains(['►', '◄']) && !art.contains("logos:"), "{art}");
             assert!(png(s, 1.0).is_some_and(|p| p.starts_with(b"\x89PNG")), "no picture: {s}");
         }
         assert!(ascii("not a diagram").is_none());

@@ -1,5 +1,4 @@
 use crate::doc::{Kind, dim, Block, Seg};
-use crate::mermaid;
 use ratatui::style::{Color, Modifier, Style};
 use std::sync::LazyLock;
 use syntect::easy::HighlightLines;
@@ -14,9 +13,14 @@ static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 pub fn code_blocks(lang: &str, code: &str, indent: &str) -> Vec<Block> {
     let lang = lang.trim();
-    if lang.eq_ignore_ascii_case("mermaid") && mermaid::ascii(code).is_some() {
+    // whether it can be drawn depends on the terminal, so layout decides
+    if lang.eq_ignore_ascii_case("mermaid") {
         return vec![Block { kind: Kind::Diagram(code.to_string()), ..Block::blank(indent) }];
     }
+    source_blocks(lang, code, indent)
+}
+
+pub fn source_blocks(lang: &str, code: &str, indent: &str) -> Vec<Block> {
     let ss = &*SYNTAXES;
     let syn = ss.find_syntax_by_token(lang).unwrap_or_else(|| ss.find_syntax_plain_text());
     let mut h = HighlightLines::new(syn, &THEMES.themes["base16-ocean.dark"]);

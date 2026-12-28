@@ -241,14 +241,26 @@ fn hard_wrap(b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
 
 fn diagram_lines(src: &str, b: &Block, width: usize, bi: usize, out: &mut Vec<DLine>) {
     let prefix = Seg::new(b.prefix.clone(), dim());
-    if let Some(image) = heading::diagram(src, width.saturating_sub(b.prefix.width())) {
+    let image = heading::diagram(src, width.saturating_sub(b.prefix.width()));
+    if image.is_none()
+        && let Some(problem) = heading::diagram_problem()
+    {
+        let note = Seg::new(format!("※ 画像にできません: {problem}"), Style::default().fg(Color::Yellow));
+        out.push(DLine { big: None, segs: vec![prefix.clone(), note], bg: None, block: bi });
+    }
+    if let Some(image) = image {
         for row in 0..image.rows {
             out.push(DLine { big: Some((image, row)), segs: vec![], bg: None, block: bi });
         }
         return;
     }
+    let Some(art) = mermaid::ascii(src) else {
+        let code = crate::code::source_blocks("mermaid", src, &b.prefix);
+        out.extend(layout_blocks(&code, width).into_iter().map(|l| DLine { block: bi, ..l }));
+        return;
+    };
     let style = Style::default().fg(Color::Rgb(140, 220, 200));
-    for line in mermaid::ascii(src).unwrap_or_default() {
+    for line in art {
         out.push(DLine { big: None, segs: vec![prefix.clone(), Seg::new(line, style)], bg: None, block: bi });
     }
 }
