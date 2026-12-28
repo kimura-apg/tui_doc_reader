@@ -8,12 +8,14 @@ pub struct Config {
     /// `mermaid = "image"`, as opposed to `"ascii"`
     pub mermaid_image: bool,
     pub insert_numbers: bool,
+    /// experimental: images from inside nvim's `:terminal`
+    pub nvim_images: bool,
     pub heading_font: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { wrap: true, tree: false, images: true, mermaid_image: true, insert_numbers: true, heading_font: None }
+        Config { wrap: true, tree: false, images: true, mermaid_image: true, insert_numbers: true, nvim_images: false, heading_font: None }
     }
 }
 
@@ -32,6 +34,7 @@ fn parse(src: &str) -> (Config, Vec<usize>) {
             ("images", Ok(v)) => config.images = v,
             ("mermaid", _) if matches!(value, "\"ascii\"" | "\"image\"") => config.mermaid_image = value == "\"image\"",
             ("insert_numbers", Ok(v)) => config.insert_numbers = v,
+            ("nvim_images", Ok(v)) => config.nvim_images = v,
             ("heading_font", _) if value.len() > 2 && value.starts_with('"') && value.ends_with('"') => {
                 config.heading_font = Some(value[1..value.len() - 1].to_string());
             }

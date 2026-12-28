@@ -44,6 +44,8 @@ struct Renderer {
     /// headings need it; diagrams bring their own
     font: Option<FontVec>,
     cell: (u32, u32),
+    /// the terminal outside nvim, which image data goes to while nvim draws the cells
+    outer: Option<Mutex<std::fs::File>>,
     state: Mutex<State>,
 }
 
@@ -126,23 +128,69 @@ fn load_font(path: Option<&str>) -> Option<FontVec> {
     load(path, index.trim().parse().unwrap_or(0))
 }
 
+/// Device of the closest ancestor on another terminal: from inside `:terminal`, the one nvim runs on.
+fn outer_tty() -> Option<String> {
+    let ps = |pid: u32| {
+        let out = Command::new("ps").args(["-o", "ppid=,tty=", "-p", &pid.to_string()]).output().ok()?;
+        let out = String::from_utf8(out.stdout).ok()?;
+        let mut fields = out.split_whitespace();
+        Some((fields.next()?.parse::<u32>().ok()?, fields.next()?.to_string()))
+    };
+    let (mut pid, own) = ps(std::process::id())?;
+    while pid > 1 {
+        let (parent, tty) = ps(pid)?;
+        if tty != own && !tty.starts_with('?') {
+            return Some(format!("/dev/{tty}"));
+        }
+        pid = parent;
+    }
+    None
+}
+
+/// The outer terminal opened for writing, and its cell size.
+fn open_outer() -> Option<(std::fs::File, (u32, u32))> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tty = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOCTTY).open(outer_tty()?).ok()?;
+    let mut size = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: TIOCGWINSZ only fills the winsize it is given, for a descriptor that stays open
+    if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut size) } != 0 || size.ws_col == 0 || size.ws_row == 0 {
+        return None;
+    }
+    let cell = (u32::from(size.ws_xpixel / size.ws_col), u32::from(size.ws_ypixel / size.ws_row));
+    (cell.0 > 0 && cell.1 > 0).then_some((tty, cell))
+}
+
 /// Returns a message when images were wanted on a capable terminal but cannot be drawn.
-pub fn init(font: Option<&str>) -> Option<String> {
+pub fn init(font: Option<&str>, through_nvim: bool) -> Option<String> {
     if let Some(reason) = unsupported() {
         let _ = UNSUPPORTED.set(reason);
         return None;
     }
-    let size = ratatui::crossterm::terminal::window_size().ok();
-    let from_size = size
-        .filter(|s| s.width != 0 && s.height != 0 && s.columns != 0 && s.rows != 0)
-        .map(|s| (u32::from(s.width / s.columns), u32::from(s.height / s.rows)));
-    let Some(cell) = from_size.or_else(query_cell) else {
-        let _ = UNSUPPORTED.set("端末がセルの大きさを返しません");
-        return None;
+    let (outer, cell) = if std::env::var_os("NVIM").is_some() {
+        if !through_nvim {
+            let _ = UNSUPPORTED.set("nvim のターミナル内です (設定の nvim_images で試せます)");
+            return None;
+        }
+        let Some((tty, cell)) = open_outer() else {
+            let _ = UNSUPPORTED.set("nvim の外側の端末を使えません");
+            return None;
+        };
+        (Some(Mutex::new(tty)), cell)
+    } else {
+        let size = ratatui::crossterm::terminal::window_size().ok();
+        let from_size = size
+            .filter(|s| s.width != 0 && s.height != 0 && s.columns != 0 && s.rows != 0)
+            .map(|s| (u32::from(s.width / s.columns), u32::from(s.height / s.rows)));
+        let Some(cell) = from_size.or_else(query_cell) else {
+            let _ = UNSUPPORTED.set("端末がセルの大きさを返しません");
+            return None;
+        };
+        (None, cell)
     };
     let font = load_font(font);
     let problem = font.is_none().then(|| "見出し用のフォントが読めないため通常表示にします (設定 heading_font)".into());
-    let _ = RENDERER.set(Renderer { font, cell, state: Mutex::default() });
+    let _ = RENDERER.set(Renderer { font, cell, outer, state: Mutex::default() });
     problem
 }
 
@@ -347,19 +395,30 @@ pub fn placeholder(row: u8, cols: u16) -> String {
     out
 }
 
+/// Writes one image command to the terminal that shows the images.
+fn send(out: &mut impl Write, escape: &str) -> std::io::Result<()> {
+    let Some(outer) = RENDERER.get().and_then(|r| r.outer.as_ref()) else { return out.write_all(escape.as_bytes()) };
+    let Ok(mut tty) = outer.lock() else { return Ok(()) };
+    // one write per chunk, so that nvim's own output cannot land inside a sequence
+    for chunk in escape.split_inclusive("\x1b\\") {
+        tty.write_all(chunk.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Sends new images; true if the frame that refers to them has to be drawn again.
 pub fn flush(out: &mut impl Write) -> std::io::Result<bool> {
     let Some(mut state) = RENDERER.get().and_then(|r| r.state.lock().ok()) else { return Ok(false) };
     // the heading being typed keeps its cells, so replacing its bitmap needs no redraw
     if let Some(escape) = state.edit_pending.take() {
-        out.write_all(escape.as_bytes())?;
+        send(out, &escape)?;
         out.flush()?;
     }
     if state.pending.is_empty() {
         return Ok(false);
     }
     for escape in state.pending.drain(..) {
-        out.write_all(escape.as_bytes())?;
+        send(out, &escape)?;
     }
     out.flush()?;
     Ok(true)
@@ -369,7 +428,7 @@ pub fn cleanup(out: &mut impl Write) -> std::io::Result<()> {
     let Some(state) = RENDERER.get().and_then(|r| r.state.lock().ok()) else { return Ok(()) };
     let edited = state.editing.as_ref().map(|_| EDIT_ID);
     for id in (FIRST_ID..FIRST_ID + state.count).chain(edited) {
-        write!(out, "\x1b_Ga=d,d=I,q=2,i={id}\x1b\\")?;
+        send(out, &format!("\x1b_Ga=d,d=I,q=2,i={id}\x1b\\"))?;
     }
     out.flush()
 }

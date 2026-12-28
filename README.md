@@ -49,6 +49,7 @@ Line numbers appear on the left edge. The current line is highlighted only in th
 
 ```sh
 tdr update
+tdr -v   # version and commit
 ```
 
 If a clone exists at `~/Development/tui_doc_reader` (override with the `TDR_DIR` environment variable), this runs `git pull --ff-only` and reinstalls with `cargo install --path`. Without a clone, it installs the latest version with `cargo install --git`. `git` and `cargo` are required. If uncommitted changes in the clone block the pull, set them aside first.
@@ -208,6 +209,7 @@ wrap = true   # false starts in horizontal scroll mode
 tree = false  # true also shows the tree when opening a file
 images = true # false keeps headings at the normal size
 mermaid = "image"     # "ascii" draws diagrams as text
+nvim_images = false   # experimental: images inside nvim's :terminal
 insert_numbers = true # false hides line numbers in INSERT
 # heading_font = "/path/to/font.otf"
 ```
@@ -231,7 +233,7 @@ Headings (`=`), paragraphs, `*bold*` `_italic_` `` `code` `` `#highlight#`, supe
 
 ### Mermaid
 
-A ` ```mermaid ` fence (`[mermaid]` + `----` in AsciiDoc). Diagrams are drawn by [merman](https://github.com/Latias94/merman). On Ghostty / kitty (outside tmux) they are images; set `mermaid = "ascii"` for text art. Icon packs such as `logos:` are not bundled: images show `?` in their place, text art leaves them out. In AsciiDoc, `image::x.svg[]` with `x.mmd` next to it draws the diagram in place of the image.
+A ` ```mermaid ` fence (`[mermaid]` + `----` in AsciiDoc). Diagrams are drawn by [merman](https://github.com/Latias94/merman). On Ghostty / kitty (outside tmux) they are images; inside nvim's `:terminal` that needs the experimental `nvim_images = true`, which sends image data straight to the terminal nvim runs on (needs `termguicolors`; the screen may glitch). set `mermaid = "ascii"` for text art. Icon packs such as `logos:` are not bundled: images show `?` in their place, text art leaves them out. In AsciiDoc, `image::x.svg[]` with `x.mmd` next to it draws the diagram in place of the image.
 
 - `graph` / `flowchart`: always drawn top to bottom (`LR` too). Edges between adjacent levels are drawn as lines; edges that skip levels or form cycles are listed below the diagram
 - `sequenceDiagram`: participants, sync / async / dashed messages, self messages

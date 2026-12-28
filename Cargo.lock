@@ -2856,6 +2856,7 @@ name = "tui_doc_reader"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "libc",
  "merman",
  "open",
  "pulldown-cmark",

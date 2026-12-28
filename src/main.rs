@@ -259,7 +259,7 @@ impl App {
                     e.numbers = config.insert_numbers;
                 }
             }
-            SettingStep::Changed(Key::HeadingFont) => {}
+            SettingStep::Changed(Key::HeadingFont | Key::NvimImages) => {}
         }
     }
 
@@ -1733,9 +1733,15 @@ fn self_update() -> i32 {
 
 fn main() -> std::io::Result<()> {
     let Some(arg) = std::env::args().nth(1) else {
-        eprintln!("usage: tdr <file.md|file.adoc|dir> | tdr config | tdr update | tdr completions zsh");
+        eprintln!("usage: tdr <file.md|file.adoc|dir> | tdr config | tdr update | tdr completions zsh | tdr -v");
         std::process::exit(2);
     };
+    if arg == "-v" || arg == "--version" {
+        let commit = env!("TDR_COMMIT");
+        let commit = if commit.is_empty() { String::new() } else { format!(" ({commit})") };
+        println!("tdr {}{commit}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if arg == "completions" {
         if std::env::args().nth(2).as_deref() != Some("zsh") {
             eprintln!("usage: tdr completions zsh");
@@ -1762,7 +1768,7 @@ fn main() -> std::io::Result<()> {
         }
     };
     let (config, warning) = config::load();
-    let (images, diagrams) = (config.images, config.mermaid_image);
+    let (images, diagrams, through_nvim) = (config.images, config.mermaid_image, config.nvim_images);
     let font = config.heading_font.clone();
     app.apply(config);
     app.status = warning.or_else(completion::auto_setup).unwrap_or_default();
@@ -1770,7 +1776,7 @@ fn main() -> std::io::Result<()> {
     // prepared even when off, so the settings screen can turn it on
     heading::set_enabled(images);
     heading::set_diagrams(diagrams);
-    if let Some(message) = heading::init(font.as_deref()).filter(|_| images) {
+    if let Some(message) = heading::init(font.as_deref(), through_nvim).filter(|_| images) {
         app.status = message;
     }
     execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
